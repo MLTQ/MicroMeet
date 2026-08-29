@@ -49,6 +49,10 @@ Gossip announcements are at most 4 KiB and contain an object ID, kind, author ID
 
 The history protocol accepts a bounded tag/topic/thread filter, a cursor, and a maximum of 100 results. Requests are at most 64 KiB and responses at most 1 MiB. A peer may return fewer results or refuse a request.
 
+When a tag neighbor appears, a node replays at most 32 recent visible announcements and starts a bounded newest-first history pull. While the neighbor remains connected, non-overlapping pulls repeat every 20–40 seconds using deterministic per-node/tag/round jitter. Each pull reads at most three pages. These limits provide eventual anti-entropy without changing the v1 announcement or history schemas, flooding full history, or claiming a delivery receipt.
+
+After finishing a history response stream, the server keeps the Iroh connection alive until the requester closes it. This lets the requester drain queued QUIC bytes before the router releases the connection.
+
 ## Attachments
 
 Attachments are Iroh raw blobs referenced by hash, size, display name, and a provider ticket. They are never downloaded automatically. Display names are metadata only; exports use an explicit caller-selected path.

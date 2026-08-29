@@ -15,8 +15,13 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 - **Rationale**: Reversible local hiding also stops intentional replication without deleting local bytes.
 
 ### `ensure_tag` / `run_tag`
-- **Does**: Joins deterministic DTT rendezvous, listens for compact announcements, and triggers bounded newest-first neighbor history sync with three short startup-race retries.
-- **Rationale**: Gossip can report a neighbor just before its sync ALPN is ready; bounded retry makes late-join catch-up reliable without a background crawler.
+- **Does**: Joins deterministic DTT rendezvous, tracks exact peers, listens for compact announcements, triggers bounded newest-first history sync, and repeats non-overlapping pulls every deterministically jittered 20–40 seconds.
+- **Rationale**: Gossip can report a neighbor just before its sync ALPN is ready, while a stable neighbor can also miss one initial attempt; short startup retries plus bounded anti-entropy provide convergence without a global crawler or synchronized polling bursts.
+
+### Neighbor announcement replay
+- **Does**: Replays at most 32 recent visible object references to direct neighbors when a new neighbor appears.
+- **Interacts with**: `recent_refs` in `sync_protocol.rs` and the existing v1 Gossip announcement shape.
+- **Rationale**: A peer running an older client can still recover posts that were created while no live Gossip neighbor existed.
 
 ### `publish`
 - **Does**: Stores and persistently tags canonical signed bytes, indexes once, joins semantic routes, and announces only a compact reference.
@@ -27,7 +32,7 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 - **Implementation note**: Dependency work is depth-bounded and large verified-object queue entries use indirection to keep the worker state compact.
 
 ### `NetworkStatus`
-- **Does**: Reports local endpoint, aggregate neighbor/sync/object state, and deterministic per-tag neighbor counts plus last sync attempt/success/error details.
+- **Does**: Reports local endpoint, aggregate neighbor/sync/object state, and deterministic per-tag peer IDs/counts plus last sync attempt/success/error details.
 - **Rationale**: Operators can distinguish an idle tag from a failed or recently successful sync without treating status as a global delivery claim.
 
 ## Contracts
@@ -35,7 +40,8 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 | Dependent | Expects | Breaking changes |
 |---|---|---|
 | `command.rs` | Successful publication means locally pinned and indexed | Returning before local persistence |
-| Peers | DHT discovers endpoints, Gossip carries <=4 KiB hints, Blobs carries signed bytes | Sending post bodies over Gossip/DHT |
+| Peers | DHT discovers endpoints, Gossip carries <=4 KiB hints, Blobs carries signed bytes, and v1 sync remains wire-compatible | Sending post bodies over Gossip/DHT or changing v1 route/ALPN schemas |
 | `store.rs` | Remote objects use the exact same insertion path as local objects | Direct database writes |
 | Blocking | Blocked authors/providers are skipped and every ALPN is endpoint-wrapped | Adding an unwrapped ALPN |
-| Agent diagnostics | Per-tag status is local observation and sorted by semantic tag | Removing timestamps/errors or claiming global state |
+| Agent diagnostics | Per-tag status is local observation, sorted by semantic tag, with sorted current peer IDs | Removing timestamps/errors/peer IDs or claiming global state |
+| Resource bounds | One sync per tag-peer can be in flight; replay and history pages are capped | Unbounded retry tasks, replay floods, or full-history scans per tick |

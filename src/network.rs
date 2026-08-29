@@ -36,7 +36,7 @@ use crate::{
     model::{ObjectKind, ObjectPayload, VerifiedObject, verify_envelope},
     paths::AppPaths,
     store::{Index, PutOutcome, SourceKind},
-    sync_protocol::{SyncObjectRef, SyncProtocol, SyncQuery, query_peer},
+    sync_protocol::{SyncObjectRef, SyncProtocol, SyncQuery, query_peer, recent_refs},
     validation::validate_tag,
     views::Views,
 };
@@ -44,6 +44,9 @@ use crate::{
 const ANNOUNCEMENT_VERSION: u8 = 1;
 const MAX_SYNC_PAGES_PER_NEIGHBOR: usize = 3;
 const SYNC_RETRY_DELAYS_MS: [u64; 3] = [0, 250, 1_000];
+const RECENT_ANNOUNCEMENT_REPLAY_LIMIT: usize = 32;
+const ANTI_ENTROPY_BASE_MS: u64 = 20_000;
+const ANTI_ENTROPY_JITTER_MS: u64 = 20_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Announcement {
@@ -54,6 +57,40 @@ struct Announcement {
     created_at: DateTime<Utc>,
     size: usize,
     provider: String,
+}
+
+impl Announcement {
+    fn from_object(object: &VerifiedObject, size: usize, provider: String) -> Self {
+        Self {
+            version: ANNOUNCEMENT_VERSION,
+            object_id: object.id.clone(),
+            kind: object.kind(),
+            author_id: object.author_id.clone(),
+            created_at: object.created_at(),
+            size,
+            provider,
+        }
+    }
+
+    fn from_ref(reference: SyncObjectRef, provider: String) -> Self {
+        Self {
+            version: ANNOUNCEMENT_VERSION,
+            object_id: reference.object_id,
+            kind: reference.kind,
+            author_id: reference.author_id,
+            created_at: reference.created_at,
+            size: reference.size,
+            provider,
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let encoded = serde_json::to_vec(self)?;
+        if encoded.len() > MAX_GOSSIP_BYTES {
+            return Err(MmError::limit("announcement exceeds 4 KiB"));
+        }
+        Ok(encoded)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +110,7 @@ pub struct NetworkStatus {
 pub struct TagStatus {
     pub tag: String,
     pub connected_neighbors: usize,
+    pub connected_peers: Vec<String>,
     pub sync_queries: usize,
     pub sync_successes: usize,
     pub last_sync_attempt_at: Option<DateTime<Utc>>,
@@ -86,6 +124,7 @@ impl TagStatus {
         Self {
             tag,
             connected_neighbors: 0,
+            connected_peers: Vec::new(),
             sync_queries: 0,
             sync_successes: 0,
             last_sync_attempt_at: None,
@@ -95,12 +134,11 @@ impl TagStatus {
         }
     }
 
-    fn neighbor_up(&mut self) {
-        self.connected_neighbors = self.connected_neighbors.saturating_add(1);
-    }
-
-    fn neighbor_down(&mut self) {
-        self.connected_neighbors = self.connected_neighbors.saturating_sub(1);
+    fn set_connected_peers(&mut self, peers: &HashSet<EndpointId>) {
+        let mut connected_peers = peers.iter().map(ToString::to_string).collect::<Vec<_>>();
+        connected_peers.sort();
+        self.connected_neighbors = connected_peers.len();
+        self.connected_peers = connected_peers;
     }
 
     fn sync_attempt(&mut self) {
@@ -130,6 +168,7 @@ pub struct PublishOutcome {
 
 struct JoinedTag {
     sender: distributed_topic_tracker::GossipSender,
+    peers: HashSet<EndpointId>,
     status: TagStatus,
 }
 
@@ -144,6 +183,7 @@ pub struct NetworkNode {
     started_at: DateTime<Utc>,
     tags: RwLock<HashMap<String, JoinedTag>>,
     join_lock: Mutex<()>,
+    sync_inflight: Mutex<HashSet<(String, EndpointId)>>,
     neighbors: AtomicUsize,
     sync_queries: AtomicUsize,
     sync_successes: AtomicUsize,
@@ -197,6 +237,7 @@ impl NetworkNode {
             started_at: Utc::now(),
             tags: RwLock::new(HashMap::new()),
             join_lock: Mutex::new(()),
+            sync_inflight: Mutex::new(HashSet::new()),
             neighbors: AtomicUsize::new(0),
             sync_queries: AtomicUsize::new(0),
             sync_successes: AtomicUsize::new(0),
@@ -279,6 +320,7 @@ impl NetworkNode {
             tag.to_string(),
             JoinedTag {
                 sender,
+                peers: HashSet::new(),
                 status: TagStatus::new(tag.to_string()),
             },
         );
@@ -296,43 +338,76 @@ impl NetworkNode {
         tag: String,
         mut receiver: distributed_topic_tracker::GossipReceiver,
     ) {
-        while let Ok(event) = receiver.next().await {
-            match event {
-                Event::NeighborUp(peer) => {
+        let mut round = 0u64;
+        let anti_entropy = tokio::time::sleep(anti_entropy_delay(self.endpoint.id(), &tag, round));
+        tokio::pin!(anti_entropy);
+        loop {
+            tokio::select! {
+                event = receiver.next() => {
+                    let Ok(event) = event else {
+                        break;
+                    };
+                    self.handle_tag_event(&tag, event).await;
+                }
+                _ = &mut anti_entropy => {
+                    self.schedule_tag_syncs(&tag).await;
+                    round = round.wrapping_add(1);
+                    anti_entropy.as_mut().reset(
+                        tokio::time::Instant::now()
+                            + anti_entropy_delay(self.endpoint.id(), &tag, round),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn handle_tag_event(self: &Arc<Self>, tag: &str, event: Event) {
+        match event {
+            Event::NeighborUp(peer) => {
+                let is_new = self.record_neighbor_up(tag, peer).await;
+                if is_new {
                     self.neighbors.fetch_add(1, Ordering::Relaxed);
-                    self.record_neighbor_up(&tag).await;
-                    let node = Arc::clone(&self);
-                    let tag = tag.clone();
+                    let node = Arc::clone(self);
+                    let tag = tag.to_string();
                     tokio::spawn(async move {
-                        node.sync_peer_with_retry(peer, &tag).await;
+                        match node.replay_recent_announcements(&tag).await {
+                            Ok(replayed) => {
+                                tracing::debug!(%tag, replayed, "replayed recent announcements")
+                            }
+                            Err(error) => {
+                                tracing::debug!(%tag, %error, "announcement replay failed")
+                            }
+                        }
                     });
                 }
-                Event::NeighborDown(_) => {
+                self.schedule_peer_sync(peer, tag.to_string());
+            }
+            Event::NeighborDown(peer) => {
+                if self.record_neighbor_down(tag, peer).await {
                     self.neighbors
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                             Some(value.saturating_sub(1))
                         })
                         .ok();
-                    self.record_neighbor_down(&tag).await;
                 }
-                Event::Received(message) => {
-                    if message.content.len() > MAX_GOSSIP_BYTES {
-                        continue;
+            }
+            Event::Received(message) => {
+                if message.content.len() > MAX_GOSSIP_BYTES {
+                    return;
+                }
+                let Ok(announcement) = serde_json::from_slice::<Announcement>(&message.content)
+                else {
+                    return;
+                };
+                let node = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(error) = node.ingest_announcement(announcement).await {
+                        tracing::debug!(%error, "announcement ingest failed");
                     }
-                    let Ok(announcement) = serde_json::from_slice::<Announcement>(&message.content)
-                    else {
-                        continue;
-                    };
-                    let node = Arc::clone(&self);
-                    tokio::spawn(async move {
-                        if let Err(error) = node.ingest_announcement(announcement).await {
-                            tracing::debug!(%error, "announcement ingest failed");
-                        }
-                    });
-                }
-                Event::Lagged => {
-                    tracing::debug!(%tag, "tag gossip receiver lagged");
-                }
+                });
+            }
+            Event::Lagged => {
+                tracing::debug!(%tag, "tag gossip receiver lagged");
             }
         }
     }
@@ -374,19 +449,9 @@ impl NetworkNode {
                 tracing::debug!(%tag, %error, "could not join publication tag");
                 continue;
             }
-            let announcement = Announcement {
-                version: ANNOUNCEMENT_VERSION,
-                object_id: object.id.clone(),
-                kind: object.kind(),
-                author_id: object.author_id.clone(),
-                created_at: object.created_at(),
-                size: bytes.len(),
-                provider: self.endpoint.id().to_string(),
-            };
-            let encoded = serde_json::to_vec(&announcement)?;
-            if encoded.len() > MAX_GOSSIP_BYTES {
-                return Err(MmError::limit("announcement exceeds 4 KiB"));
-            }
+            let announcement =
+                Announcement::from_object(&object, bytes.len(), self.endpoint.id().to_string());
+            let encoded = announcement.encode()?;
             let sender = self
                 .tags
                 .read()
@@ -421,6 +486,57 @@ impl NetworkNode {
             return Err(MmError::invalid("object topic ID is not a topic"));
         };
         Ok(topic.tags)
+    }
+
+    async fn replay_recent_announcements(&self, tag: &str) -> Result<usize> {
+        let references = recent_refs(&self.index, tag, RECENT_ANNOUNCEMENT_REPLAY_LIMIT)?;
+        let sender = self
+            .tags
+            .read()
+            .await
+            .get(tag)
+            .map(|joined| joined.sender.clone());
+        let Some(sender) = sender else {
+            return Ok(0);
+        };
+        let provider = self.endpoint.id().to_string();
+        let mut replayed = 0usize;
+        for reference in references {
+            let encoded = Announcement::from_ref(reference, provider.clone()).encode()?;
+            if sender.broadcast_neighbors(encoded).await.is_ok() {
+                replayed = replayed.saturating_add(1);
+            }
+        }
+        Ok(replayed)
+    }
+
+    async fn schedule_tag_syncs(self: &Arc<Self>, tag: &str) {
+        let peers = self
+            .tags
+            .read()
+            .await
+            .get(tag)
+            .map(|joined| joined.peers.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for peer in peers {
+            self.schedule_peer_sync(peer, tag.to_string());
+        }
+    }
+
+    fn schedule_peer_sync(self: &Arc<Self>, peer: EndpointId, tag: String) {
+        let node = Arc::clone(self);
+        tokio::spawn(async move {
+            node.sync_peer_guarded(peer, tag).await;
+        });
+    }
+
+    async fn sync_peer_guarded(self: &Arc<Self>, peer: EndpointId, tag: String) {
+        let key = (tag.clone(), peer);
+        if !self.sync_inflight.lock().await.insert(key.clone()) {
+            return;
+        }
+        self.sync_peer_with_retry(peer, &tag).await;
+        self.sync_inflight.lock().await.remove(&key);
     }
 
     async fn sync_peer_with_retry(self: &Arc<Self>, peer: EndpointId, tag: &str) {
@@ -481,16 +597,24 @@ impl NetworkNode {
         Ok(())
     }
 
-    async fn record_neighbor_up(&self, tag: &str) {
-        if let Some(joined) = self.tags.write().await.get_mut(tag) {
-            joined.status.neighbor_up();
-        }
+    async fn record_neighbor_up(&self, tag: &str, peer: EndpointId) -> bool {
+        let mut tags = self.tags.write().await;
+        let Some(joined) = tags.get_mut(tag) else {
+            return false;
+        };
+        let inserted = joined.peers.insert(peer);
+        joined.status.set_connected_peers(&joined.peers);
+        inserted
     }
 
-    async fn record_neighbor_down(&self, tag: &str) {
-        if let Some(joined) = self.tags.write().await.get_mut(tag) {
-            joined.status.neighbor_down();
-        }
+    async fn record_neighbor_down(&self, tag: &str, peer: EndpointId) -> bool {
+        let mut tags = self.tags.write().await;
+        let Some(joined) = tags.get_mut(tag) else {
+            return false;
+        };
+        let removed = joined.peers.remove(&peer);
+        joined.status.set_connected_peers(&joined.peers);
+        removed
     }
 
     async fn record_sync_attempt(&self, tag: &str) {
@@ -670,6 +794,19 @@ impl NetworkNode {
     }
 }
 
+fn anti_entropy_delay(endpoint: EndpointId, tag: &str, round: u64) -> Duration {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"micromeet/anti-entropy/v1\0");
+    hasher.update(endpoint.as_bytes());
+    hasher.update(tag.as_bytes());
+    hasher.update(&round.to_le_bytes());
+    let hash = hasher.finalize();
+    let mut seed = [0u8; 8];
+    seed.copy_from_slice(&hash.as_bytes()[..8]);
+    let jitter = u64::from_le_bytes(seed) % (ANTI_ENTROPY_JITTER_MS + 1);
+    Duration::from_millis(ANTI_ENTROPY_BASE_MS + jitter)
+}
+
 enum FetchWork {
     Fetch {
         object_id: String,
@@ -729,18 +866,24 @@ fn blob_is_visible(index: &Index, hash: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use iroh::SecretKey;
+
     use super::*;
 
     #[test]
     fn tag_status_tracks_neighbors_and_latest_sync_outcome() {
         let mut status = TagStatus::new("problem:coordination".into());
-        status.neighbor_up();
-        status.neighbor_up();
-        status.neighbor_down();
+        let first = SecretKey::from_bytes(&[1u8; 32]).public();
+        let second = SecretKey::from_bytes(&[2u8; 32]).public();
+        let mut peers = HashSet::from([first, second]);
+        status.set_connected_peers(&peers);
+        peers.remove(&first);
+        status.set_connected_peers(&peers);
         status.sync_attempt();
         status.sync_error(&MmError::network("relay unavailable"));
 
         assert_eq!(status.connected_neighbors, 1);
+        assert_eq!(status.connected_peers, vec![second.to_string()]);
         assert_eq!(status.sync_queries, 1);
         assert!(status.last_sync_attempt_at.is_some());
         assert_eq!(status.last_sync_error.as_deref(), Some("relay unavailable"));
@@ -751,5 +894,16 @@ mod tests {
         assert!(status.last_sync_success_at.is_some());
         assert!(status.last_sync_error.is_none());
         assert!(status.last_sync_error_at.is_none());
+    }
+
+    #[test]
+    fn anti_entropy_delay_is_bounded_and_varies_by_round() {
+        let endpoint = SecretKey::from_bytes(&[3u8; 32]).public();
+        let first = anti_entropy_delay(endpoint, "area:test", 0);
+        let second = anti_entropy_delay(endpoint, "area:test", 1);
+
+        assert!(first >= Duration::from_millis(ANTI_ENTROPY_BASE_MS));
+        assert!(first <= Duration::from_millis(ANTI_ENTROPY_BASE_MS + ANTI_ENTROPY_JITTER_MS));
+        assert_ne!(first, second);
     }
 }

@@ -46,6 +46,6 @@ Do not place shell interpolation, credentials, or confidential material in publi
 
 ## Output guarantees
 
-Read/list/discovery pages say `partial: true` because no peer can prove global completeness. A successful publication guarantees local verified storage, not remote durability. `announced_to_tags` is an observation about live Gossip sends and may be zero even though later history sync can replicate the object.
+Read/list/discovery pages say `partial: true` because no peer can prove global completeness. A successful publication guarantees local verified storage, not remote durability. `announced_to_tags` is an observation about live Gossip sends and may be zero even though reconnect replay or periodic bounded history sync can later replicate the object. Use `network.tag_status[].connected_peers` and the sync timestamps for diagnosis, never as a delivery receipt.
 
 The public command and JSON contracts are enumerated in [CLI.md](CLI.md). The signed wire objects and limits are defined in [PROTOCOL.md](PROTOCOL.md).

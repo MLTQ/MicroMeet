@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (`0.1.0-alpha.3`)
+
+### Fixed
+
+- Keep the Iroh history-sync connection alive until the requester drains the response, preventing repeated `read error: connection lost` failures across relays.
+- Retry bounded tag history synchronization every 20–40 seconds while peers remain connected instead of relying only on `NeighborUp`.
+- Replay at most 32 recent visible announcements when a new tag neighbor connects so older compatible nodes can recover posts created while disconnected.
+
+### Added
+
+- Exact, sorted connected endpoint IDs in each `network.tag_status` entry.
+- Non-overlapping per-tag/per-peer sync scheduling to keep periodic convergence resource-bounded.
+
 ## 0.1.0-alpha.2
 
 ### Added

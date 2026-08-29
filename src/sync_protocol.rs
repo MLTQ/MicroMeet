@@ -66,57 +66,75 @@ impl SyncProtocol {
     }
 
     fn query(&self, query: SyncQuery) -> Result<SyncResponse> {
-        if query.tag.is_none() && query.topic_id.is_none() && query.thread_id.is_none() {
-            return Err(MmError::invalid("sync query requires a routing filter"));
-        }
-        let limit = query.limit.clamp(1, MAX_QUERY_RESULTS);
-        let blocked = self.index.blocked_authors()?;
-        let visible = Views::new(self.index.clone()).visible_object_ids()?;
-        let objects = self.index.all_objects()?;
-        let by_id: HashMap<&str, &StoredObject> = objects
-            .iter()
-            .map(|stored| (stored.object.id.as_str(), stored))
-            .collect();
-        let mut matching = objects
-            .iter()
-            .filter(|stored| visible.contains(&stored.object.id))
-            .filter(|stored| {
-                query
-                    .before_cursor
-                    .is_none_or(|cursor| stored.cursor < cursor)
-            })
-            .filter(|stored| matches_query(stored, &query, &by_id, &blocked))
-            .collect::<Vec<_>>();
-        matching.sort_by(|left, right| right.cursor.cmp(&left.cursor));
-        let has_more = matching.len() > limit;
-        matching.truncate(limit);
-        let next_cursor = has_more
-            .then(|| matching.last().map(|stored| stored.cursor))
-            .flatten();
-        matching.sort_by(|left, right| {
-            left.object
-                .kind()
-                .dependency_order()
-                .cmp(&right.object.kind().dependency_order())
-                .then_with(|| left.cursor.cmp(&right.cursor))
-        });
-        let mut refs = Vec::with_capacity(matching.len());
-        for stored in matching {
-            refs.push(SyncObjectRef {
-                object_id: stored.object.id.clone(),
-                kind: stored.object.kind(),
-                author_id: stored.object.author_id.clone(),
-                created_at: stored.object.created_at(),
-                size: stored.object.to_bytes()?.len(),
-            });
-        }
-        Ok(SyncResponse {
-            as_of: Utc::now(),
-            partial: true,
-            next_cursor,
-            objects: refs,
-        })
+        query_index(&self.index, query)
     }
+}
+
+pub(crate) fn recent_refs(index: &Index, tag: &str, limit: usize) -> Result<Vec<SyncObjectRef>> {
+    Ok(query_index(
+        index,
+        SyncQuery {
+            tag: Some(tag.to_string()),
+            topic_id: None,
+            thread_id: None,
+            before_cursor: None,
+            limit,
+        },
+    )?
+    .objects)
+}
+
+fn query_index(index: &Index, query: SyncQuery) -> Result<SyncResponse> {
+    if query.tag.is_none() && query.topic_id.is_none() && query.thread_id.is_none() {
+        return Err(MmError::invalid("sync query requires a routing filter"));
+    }
+    let limit = query.limit.clamp(1, MAX_QUERY_RESULTS);
+    let blocked = index.blocked_authors()?;
+    let visible = Views::new(index.clone()).visible_object_ids()?;
+    let objects = index.all_objects()?;
+    let by_id: HashMap<&str, &StoredObject> = objects
+        .iter()
+        .map(|stored| (stored.object.id.as_str(), stored))
+        .collect();
+    let mut matching = objects
+        .iter()
+        .filter(|stored| visible.contains(&stored.object.id))
+        .filter(|stored| {
+            query
+                .before_cursor
+                .is_none_or(|cursor| stored.cursor < cursor)
+        })
+        .filter(|stored| matches_query(stored, &query, &by_id, &blocked))
+        .collect::<Vec<_>>();
+    matching.sort_by(|left, right| right.cursor.cmp(&left.cursor));
+    let has_more = matching.len() > limit;
+    matching.truncate(limit);
+    let next_cursor = has_more
+        .then(|| matching.last().map(|stored| stored.cursor))
+        .flatten();
+    matching.sort_by(|left, right| {
+        left.object
+            .kind()
+            .dependency_order()
+            .cmp(&right.object.kind().dependency_order())
+            .then_with(|| left.cursor.cmp(&right.cursor))
+    });
+    let mut refs = Vec::with_capacity(matching.len());
+    for stored in matching {
+        refs.push(SyncObjectRef {
+            object_id: stored.object.id.clone(),
+            kind: stored.object.kind(),
+            author_id: stored.object.author_id.clone(),
+            created_at: stored.object.created_at(),
+            size: stored.object.to_bytes()?.len(),
+        });
+    }
+    Ok(SyncResponse {
+        as_of: Utc::now(),
+        partial: true,
+        next_cursor,
+        objects: refs,
+    })
 }
 
 impl ProtocolHandler for SyncProtocol {
@@ -144,6 +162,7 @@ impl ProtocolHandler for SyncProtocol {
             .map_err(AcceptError::from_err)?;
         send.finish().map_err(AcceptError::from_err)?;
         drop(permit);
+        connection.closed().await;
         Ok(())
     }
 }
@@ -174,6 +193,7 @@ pub async fn query_peer(
         .read_to_end(MAX_SYNC_RESPONSE_BYTES)
         .await
         .map_err(|error| MmError::network(format!("peer sync response failed: {error}")))?;
+    connection.close(0u32.into(), b"sync complete");
     let response: SyncResponse = serde_json::from_slice(&bytes)?;
     if response.objects.len() > MAX_QUERY_RESULTS {
         return Err(MmError::limit("peer returned too many sync references"));
@@ -217,4 +237,97 @@ fn matches_query(
         &topic.object.payload,
         ObjectPayload::TopicRoot(root) if root.tags.iter().any(|candidate| candidate == tag)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use chrono::Utc;
+    use ed25519_dalek::SigningKey;
+    use iroh::{Endpoint, RelayMode, endpoint::presets, protocol::Router};
+    use tempfile::tempdir;
+
+    use crate::{
+        model::{ObjectPayload, TopicRootV1, sign_object},
+        store::SourceKind,
+    };
+
+    use super::*;
+
+    #[test]
+    fn recent_refs_reuses_the_tag_visibility_filter() -> Result<()> {
+        let directory = tempdir()?;
+        let index = Index::open(&directory.path().join("index.redb"))?;
+        let signing = SigningKey::from_bytes(&iroh::SecretKey::from_bytes(&[9u8; 32]).to_bytes());
+        let included = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "Included".into(),
+                description: "A matching topic".into(),
+                tags: vec!["area:test".into()],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            &signing,
+        )?;
+        let excluded = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "Excluded".into(),
+                description: "A different route".into(),
+                tags: vec!["area:other".into()],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            &signing,
+        )?;
+        index.put_object(included.clone(), SourceKind::Local, None)?;
+        index.put_object(excluded, SourceKind::Local, None)?;
+
+        let references = recent_refs(&index, "area:test", 10)?;
+
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].object_id, included.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn response_remains_available_until_the_client_drains_it()
+    -> std::result::Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let index = Index::open(&directory.path().join("index.redb"))?;
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let router = Router::builder(server)
+            .accept(SYNC_ALPN, SyncProtocol::new(index))
+            .spawn();
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+
+        let connection = client.connect(router.endpoint().addr(), SYNC_ALPN).await?;
+        let (mut send, mut receive) = connection.open_bi().await?;
+        let request = serde_json::to_vec(&SyncQuery {
+            tag: Some("area:test".into()),
+            topic_id: None,
+            thread_id: None,
+            before_cursor: None,
+            limit: 10,
+        })?;
+        send.write_all(&request).await?;
+        send.finish()?;
+        let bytes = receive.read_to_end(MAX_SYNC_RESPONSE_BYTES).await?;
+        let response: SyncResponse = serde_json::from_slice(&bytes)?;
+
+        connection.close(0u32.into(), b"test complete");
+        client.close().await;
+        router.shutdown().await?;
+
+        assert!(response.objects.is_empty());
+        Ok(())
+    }
 }

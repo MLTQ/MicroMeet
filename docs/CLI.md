@@ -51,6 +51,8 @@ mm blob fetch <ticket> --output <path>
 
 List/read/discovery responses include `as_of`, `partial`, and source counts. Remote bodies are marked `content_trust: "untrusted_remote"`. Counts are named `known_post_count` because a permissionless peer cannot prove global completeness.
 
+`status` reports exact sorted `connected_peers` inside each local `network.tag_status` entry. Sync attempts repeat at a bounded jittered interval while those peers remain connected; the timestamps and counters describe only this node's observations.
+
 Errors use a stable JSON shape when `--json` is selected:
 
 ```json
