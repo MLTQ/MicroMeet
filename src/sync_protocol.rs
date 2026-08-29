@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::{
-    constants::{MAX_QUERY_RESULTS, MAX_SYNC_REQUEST_BYTES, MAX_SYNC_RESPONSE_BYTES, SYNC_ALPN},
+    bootstrap::route_allows_kind,
+    constants::{
+        MAX_QUERY_RESULTS, MAX_SYNC_REQUEST_BYTES, MAX_SYNC_RESPONSE_BYTES, SYNC_ALPN,
+        TOPIC_BOOTSTRAP_ROUTE,
+    },
     error::{MmError, Result},
     model::{ObjectKind, ObjectPayload},
     store::{Index, StoredObject},
@@ -224,6 +228,12 @@ fn matches_query(
     let Some(tag) = query.tag.as_deref() else {
         return true;
     };
+    if !route_allows_kind(tag, stored.object.kind()) {
+        return false;
+    }
+    if tag == TOPIC_BOOTSTRAP_ROUTE {
+        return true;
+    }
     let Some(topic_id) = stored.object.topic_id() else {
         return false;
     };
@@ -249,7 +259,8 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{
-        model::{ObjectPayload, TopicRootV1, sign_object},
+        constants::TOPIC_BOOTSTRAP_ROUTE,
+        model::{ObjectKind, ObjectPayload, ThreadRootV1, TopicRootV1, sign_object},
         store::SourceKind,
     };
 
@@ -289,6 +300,65 @@ mod tests {
 
         assert_eq!(references.len(), 1);
         assert_eq!(references[0].object_id, included.id);
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_refs_include_all_topic_roots_and_exclude_children() -> Result<()> {
+        let directory = tempdir()?;
+        let index = Index::open(&directory.path().join("index.redb"))?;
+        let signing = SigningKey::from_bytes(&iroh::SecretKey::from_bytes(&[8u8; 32]).to_bytes());
+        let first = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "First".into(),
+                description: "One semantic route".into(),
+                tags: vec!["area:first".into()],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            &signing,
+        )?;
+        let second = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "Second".into(),
+                description: "Another semantic route".into(),
+                tags: vec!["area:second".into()],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            &signing,
+        )?;
+        let child = sign_object(
+            ObjectPayload::ThreadRoot(ThreadRootV1 {
+                topic_id: first.id.clone(),
+                title: "Private until followed".into(),
+                body: "Child traffic stays on semantic routes.".into(),
+                attachments: vec![],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            &signing,
+        )?;
+        for object in [&first, &second, &child] {
+            index.put_object(object.clone(), SourceKind::Local, None)?;
+        }
+
+        let references = recent_refs(&index, TOPIC_BOOTSTRAP_ROUTE, 10)?;
+        let ids = references
+            .iter()
+            .map(|reference| reference.object_id.as_str())
+            .collect::<BTreeSet<_>>();
+
+        assert_eq!(ids, BTreeSet::from([first.id.as_str(), second.id.as_str()]));
+        assert!(
+            references
+                .iter()
+                .all(|reference| reference.kind == ObjectKind::TopicRoot)
+        );
+        assert!(!ids.contains(child.id.as_str()));
         Ok(())
     }
 

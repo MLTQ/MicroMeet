@@ -110,7 +110,16 @@ fn status_reports_versioned_capabilities_and_enforced_limits() -> TestResult {
         capabilities["protocols"]["history_sync"],
         "micromeet/sync/1"
     );
+    assert_eq!(
+        capabilities["protocols"]["topic_bootstrap"],
+        "micromeet:topics"
+    );
     assert!(capabilities["features"].as_array().is_some());
+    assert!(
+        capabilities["features"]
+            .as_array()
+            .is_some_and(|features| features.contains(&Value::String("topic_bootstrap_v1".into())))
+    );
     assert!(
         capabilities["limits"]["reserved_local_index_objects"]
             .as_u64()

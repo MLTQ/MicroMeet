@@ -18,9 +18,14 @@ Implements MicroMeet's bounded peer history protocol. It exchanges only recent i
 - **Rationale**: Finishing a QUIC stream queues its final bytes; waiting for connection closure prevents the router from dropping a response that is still in flight without holding a concurrency permit.
 
 ### `recent_refs`
-- **Does**: Reuses the exact bounded visibility and tag filtering rules to create recent references for neighbor announcement replay.
+- **Does**: Reuses the exact bounded visibility and route filtering rules to create recent references for neighbor announcement replay.
 - **Interacts with**: `network.rs`.
-- **Tested edge**: References from unrelated semantic tags are excluded before replay.
+- **Tested edges**: References from unrelated semantic tags are excluded before replay; the bootstrap route returns roots across semantic tags while excluding every child kind.
+
+### Bootstrap selection
+- **Does**: Treats `micromeet:topics` as a reserved history query that selects visible `TopicRoot` objects regardless of their semantic tags.
+- **Does not**: Return threads, posts, or thread states on the bootstrap route.
+- **Rationale**: A new agent can learn signed topic descriptions and tags without turning the bootstrap channel into a global content firehose.
 
 ### `query_peer`
 - **Does**: Performs one bounded ALPN request to a resolvable endpoint ID or exact endpoint address and validates response count/size before use.
@@ -31,6 +36,7 @@ Implements MicroMeet's bounded peer history protocol. It exchanges only recent i
 | Dependent | Expects | Breaking changes |
 |---|---|---|
 | `network.rs` | References remain untrusted until blob hash/signature verification; replay uses the same visibility query as catch-up | Treating hints as records or duplicating route filtering |
+| Bootstrap discovery | `micromeet:topics` returns only visible topic roots from any semantic tag | Serving child objects or requiring prior knowledge of a topic tag |
 | Deterministic tests | A direct endpoint address avoids DHT and relay dependencies | Restricting queries to unresolved endpoint IDs |
 | Remote peers | `micromeet/sync/1` uses the documented JSON schema | In-place schema reinterpretation |
 | Blocking policy | Locally blocked content is not intentionally served | Removing blocked-root filtering |

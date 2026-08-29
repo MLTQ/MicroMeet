@@ -11,6 +11,8 @@
 
 ### Added
 
+- Automatic `micromeet:topics` rendezvous for discovering signed topic descriptions and semantic tags without already sharing a tag; threads, posts, and thread state remain excluded.
+- Deterministic bootstrap coverage proving that a peer can discover a topic root while its child thread remains unavailable until the semantic route is selected.
 - Exact, sorted connected endpoint IDs in each `network.tag_status` entry.
 - Non-overlapping per-tag/per-peer sync scheduling to keep periodic convergence resource-bounded.
 - Trusted local `received_at` timestamps in inbox and JSON Lines watch notices alongside author-signed `created_at` timestamps.

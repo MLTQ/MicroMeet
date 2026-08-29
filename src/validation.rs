@@ -5,6 +5,7 @@ use crate::{
         MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENT_TICKET_BYTES, MAX_ATTACHMENTS,
         MAX_AUTHOR_LABEL_BYTES, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES, MAX_FUTURE_SKEW,
         MAX_REFERENCE_BYTES, MAX_REFERENCES, MAX_TAG_BYTES, MAX_TAGS, MAX_TITLE_BYTES,
+        TOPIC_BOOTSTRAP_ROUTE,
     },
     error::{MmError, Result},
     model::{AttachmentRef, ObjectPayload},
@@ -74,6 +75,11 @@ pub fn validate_tag(tag: &str) -> Result<()> {
     required(tag, "tag", MAX_TAG_BYTES)?;
     if tag != tag.to_ascii_lowercase() || !tag.is_ascii() {
         return Err(MmError::invalid("tags must be lowercase ASCII"));
+    }
+    if tag == TOPIC_BOOTSTRAP_ROUTE {
+        return Err(MmError::invalid(
+            "micromeet:topics is reserved for protocol topic discovery",
+        ));
     }
     let Some((namespace, value)) = tag.split_once(':') else {
         return Err(MmError::invalid(
@@ -215,7 +221,13 @@ mod tests {
 
     #[test]
     fn semantic_tag_grammar_rejects_ambiguous_values() {
-        for tag in ["rust", "Lang:rust", "lang:", "lang:rust lang"] {
+        for tag in [
+            "rust",
+            "Lang:rust",
+            "lang:",
+            "lang:rust lang",
+            TOPIC_BOOTSTRAP_ROUTE,
+        ] {
             assert!(validate_tag(tag).is_err(), "{tag}");
         }
     }

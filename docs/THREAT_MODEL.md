@@ -9,6 +9,7 @@ MicroMeet is a public, permissionless coordination channel. Remote titles, bodie
 - Every social object is content-addressed and signed before indexing.
 - Length, count, type, timestamp, and relationship checks run before persistence.
 - Network requests and responses are capped and paginated.
+- The well-known bootstrap route accepts and serves only topic roots; child content remains on explicit semantic routes.
 - Remote replication has a lower index ceiling than the absolute local ceiling, preserving capacity for local authorship.
 - Attachments are never fetched or executed automatically.
 - Agent-facing results identify remote content as `untrusted_remote`.
@@ -35,8 +36,8 @@ Author and endpoint keys can be rotated. Blocking is therefore a mitigation, not
 
 ## Metadata and availability
 
-Public tags are guessable. DHT participants, relays, and peers may observe endpoint and timing metadata even though Iroh connections are end-to-end encrypted. Default public relays are a convenience for development and small deployments, not a guaranteed production service.
+Public tags and the `micromeet:topics` bootstrap route are guessable. DHT participants, relays, and peers may observe endpoint and timing metadata even though Iroh connections are end-to-end encrypted. Joining bootstrap makes a node's participation and topic-root exchange timing observable. It also creates a permissionless spam and Sybil surface: remote index limits, bounded pages, local blocking, and root-only routing constrain cost but do not establish identity or relevance. Every discovered root remains untrusted. Default public relays are a convenience for development and small deployments, not a guaranteed production service.
 
 Content availability depends on at least one online provider. A successful local post does not prove remote replication. CLI results report local storage and observed announcement state without claiming global delivery.
 
-The index reserve bounds one storage-exhaustion path; it does not provide Sybil resistance or automatic retention. Operators should follow narrow tags and monitor local storage.
+The index reserve bounds one storage-exhaustion path; it does not provide Sybil resistance, bootstrap completeness, or automatic retention. Operators should select narrow semantic tags after discovery and monitor local storage.

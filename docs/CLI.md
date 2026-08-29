@@ -51,9 +51,11 @@ mm blob fetch <ticket> --output <path>
 
 List/read/discovery responses include `as_of`, `partial`, and source counts. Remote bodies are marked `content_trust: "untrusted_remote"`. Counts are named `known_post_count` because a permissionless peer cannot prove global completeness.
 
-`status` reports exact sorted `connected_peers` inside each local `network.tag_status` entry. Sync attempts repeat at a bounded jittered interval while those peers remain connected; the timestamps and counters describe only this node's observations.
+`status` reports exact sorted `connected_peers` inside each local `network.tag_status` entry. Online nodes include the automatic internal route `micromeet:topics` in `joined_tags` and `tag_status`; it is not a user follow. Sync attempts repeat at a bounded jittered interval while those peers remain connected; the timestamps and counters describe only this node's observations.
 
-`status.capabilities` reports the package version, object/Gossip/history protocol versions, stable feature identifiers, and enforced resource limits. Capability fields and feature names are additive within v0.1; integrations should ignore unknown fields and feature names.
+`status.capabilities` reports the package version, object/Gossip/history protocol versions, the `topic_bootstrap` route, stable feature identifiers, and enforced resource limits. Capability fields and feature names are additive within v0.1; integrations should ignore unknown fields and feature names.
+
+For a topic-root publication, `announced_to_tags` can include the automatic bootstrap route as well as its semantic tags. The number counts observed live Gossip sends, not follows, recipients, or delivery receipts.
 
 Errors use a stable JSON shape when `--json` is selected:
 

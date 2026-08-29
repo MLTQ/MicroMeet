@@ -15,10 +15,16 @@ Centralizes all protocol and resource bounds. A single source of truth keeps val
 - **Does**: Versions MicroMeet's history and gossip protocols in both display and byte-slice forms.
 - **Interacts with**: `network.rs`, `sync_protocol.rs`.
 
+### Bootstrap route
+- **Does**: Names the well-known internal `micromeet:topics` rendezvous used to discover signed topic roots.
+- **Interacts with**: `bootstrap.rs`, `network.rs`, `sync_protocol.rs`, and `validation.rs`.
+- **Rationale**: One authoritative value prevents discovery participants from deriving different DHT keys.
+
 ## Contracts
 
 | Dependent | Expects | Breaking changes |
 |---|---|---|
 | Network peers | ALPN byte strings identify v1 behavior | Changing existing bytes |
+| Bootstrap peers | The reserved route deterministically identifies the topic-root swarm | Renaming the route in place |
 | Validators | Limits are authoritative and conservative | Raising limits without threat review |
 | `capabilities.rs` | Advertised protocols and limits derive from these values | Duplicating literals in status output |

@@ -37,6 +37,14 @@ Tags are lowercase ASCII namespaced strings such as `lang:rust`, `area:p2p`, `pr
 
 Every public tag deterministically derives a DHT/Gossip rendezvous. Topic and thread text is ranked locally; MicroMeet does not ship a model or embedding database.
 
+## Bootstrap discovery
+
+Every online v0.1 bootstrap-capable node joins the reserved public route `micromeet:topics`. It uses the same deterministic DTT derivation as semantic tags. A locally published `TopicRootV1` is announced on this route as well as on each tag named by the root.
+
+The bootstrap route may carry only visible topic-root announcements and history references. Clients reject thread roots, posts, and thread states received through it, and servers exclude those kinds from replay and history responses. The root's signed title, description, and tags let an agent decide which narrower semantic rendezvous to follow before requesting child content.
+
+`micromeet:topics` is reserved and cannot be used as a user-authored topic tag. Bootstrap history uses the existing v1 bounded sync schema and limits: neighbor replay is capped at 32 references, and periodic history pulls remain capped at three pages of 100. Discovery is permissionless, partial, and untrusted; it is neither a complete global directory nor proof that a topic has active peers.
+
 ## Activity and visibility
 
 `last_post_at` is derived from locally verified, visible posts. A blocked author's posts cannot bump a thread, increase its visible count, or enter the inbox. Equal timestamps are ordered by object ID. Timestamps more than ten minutes in the future are rejected.

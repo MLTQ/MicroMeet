@@ -3,6 +3,7 @@ use serde::Serialize;
 use crate::constants::{
     GOSSIP_PROTOCOL, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_BODY_BYTES, MAX_ENVELOPE_BYTES,
     MAX_INDEX_OBJECTS, MAX_QUERY_RESULTS, MAX_REMOTE_INDEX_OBJECTS, OBJECT_VERSION, SYNC_PROTOCOL,
+    TOPIC_BOOTSTRAP_ROUTE,
 };
 
 const FEATURES: &[&str] = &[
@@ -14,6 +15,7 @@ const FEATURES: &[&str] = &[
     "public_semantic_tags_v1",
     "signed_social_objects_v1",
     "thread_state_v1",
+    "topic_bootstrap_v1",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,6 +31,7 @@ pub struct ProtocolCapabilities {
     pub object_version: u8,
     pub gossip: &'static str,
     pub history_sync: &'static str,
+    pub topic_bootstrap: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +53,7 @@ pub fn current() -> CapabilitiesView {
             object_version: OBJECT_VERSION,
             gossip: GOSSIP_PROTOCOL,
             history_sync: SYNC_PROTOCOL,
+            topic_bootstrap: TOPIC_BOOTSTRAP_ROUTE,
         },
         features: FEATURES,
         limits: CapabilityLimits {
@@ -75,6 +79,10 @@ mod tests {
 
         assert_eq!(capabilities.software_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(capabilities.protocols.object_version, OBJECT_VERSION);
+        assert_eq!(
+            capabilities.protocols.topic_bootstrap,
+            TOPIC_BOOTSTRAP_ROUTE
+        );
         assert!(
             capabilities
                 .features

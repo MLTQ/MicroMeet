@@ -7,7 +7,7 @@ Builds the machine-readable capability manifest returned by `mm status`. It keep
 ## Components
 
 ### `CapabilitiesView`
-- **Does**: Reports the running software version, supported protocol identifiers, stable feature names, and relevant resource limits.
+- **Does**: Reports the running software version, supported protocol/bootstrap identifiers, stable feature names, and relevant resource limits.
 - **Interacts with**: `StatusView` in `command.rs`.
 
 ### `current`
@@ -19,5 +19,6 @@ Builds the machine-readable capability manifest returned by `mm status`. It keep
 | Dependent | Expects | Breaking changes |
 |---|---|---|
 | Agent integrations | Feature names are sorted, additive identifiers | Renaming/removing an existing feature |
+| Discovery adapters | The bootstrap route and `topic_bootstrap_v1` support are explicit | Guessing a rendezvous identifier |
 | `command.rs` | Construction is infallible and side-effect free | Requiring daemon state or I/O |
 | Operators | Reported limits equal enforced constants | Hard-coded duplicate values |

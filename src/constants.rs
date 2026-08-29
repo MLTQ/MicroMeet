@@ -26,6 +26,7 @@ pub const MAX_REMOTE_INDEX_OBJECTS: u64 = 45_000;
 pub const MAX_OBJECTS_PER_AUTHOR: usize = 10_000;
 pub const MAX_FUTURE_SKEW: Duration = Duration::from_secs(10 * 60);
 
+pub const TOPIC_BOOTSTRAP_ROUTE: &str = "micromeet:topics";
 pub const SYNC_PROTOCOL: &str = "micromeet/sync/1";
 pub const GOSSIP_PROTOCOL: &str = "micromeet/gossip/1";
 pub const SYNC_ALPN: &[u8] = SYNC_PROTOCOL.as_bytes();

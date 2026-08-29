@@ -30,7 +30,11 @@ use tokio::sync::{Mutex, RwLock};
 use crate::{
     attachments::Attachments,
     blocking::BlockedProtocol,
-    constants::{GOSSIP_ALPN, MAX_ENVELOPE_BYTES, MAX_GOSSIP_BYTES, MAX_QUERY_RESULTS, SYNC_ALPN},
+    bootstrap::route_allows_kind,
+    constants::{
+        GOSSIP_ALPN, MAX_ENVELOPE_BYTES, MAX_GOSSIP_BYTES, MAX_QUERY_RESULTS, SYNC_ALPN,
+        TOPIC_BOOTSTRAP_ROUTE,
+    },
     error::{MmError, Result},
     identity::LocalIdentity,
     model::{ObjectKind, ObjectPayload, VerifiedObject, verify_envelope},
@@ -244,6 +248,9 @@ impl NetworkNode {
         });
 
         if !offline {
+            if let Err(error) = node.ensure_route(TOPIC_BOOTSTRAP_ROUTE).await {
+                tracing::warn!(%error, "failed to join topic bootstrap route");
+            }
             for follow in node.index.follows()? {
                 if let Some(tag) = follow.strip_prefix("tag:")
                     && let Err(error) = node.ensure_tag(tag).await
@@ -289,6 +296,10 @@ impl NetworkNode {
 
     pub async fn ensure_tag(self: &Arc<Self>, tag: &str) -> Result<bool> {
         validate_tag(tag)?;
+        self.ensure_route(tag).await
+    }
+
+    async fn ensure_route(self: &Arc<Self>, tag: &str) -> Result<bool> {
         if self.offline {
             return Ok(false);
         }
@@ -400,8 +411,9 @@ impl NetworkNode {
                     return;
                 };
                 let node = Arc::clone(self);
+                let tag = tag.to_string();
                 tokio::spawn(async move {
-                    if let Err(error) = node.ingest_announcement(announcement).await {
+                    if let Err(error) = node.ingest_announcement(&tag, announcement).await {
                         tracing::debug!(%error, "announcement ingest failed");
                     }
                 });
@@ -413,7 +425,7 @@ impl NetworkNode {
     }
 
     pub async fn publish(self: &Arc<Self>, object: VerifiedObject) -> Result<PublishOutcome> {
-        let tags = self.tags_for_object(&object)?;
+        let routes = self.routes_for_object(&object)?;
         let bytes = object.to_bytes()?;
         let mut temporary = self
             .blobs
@@ -444,9 +456,9 @@ impl NetworkNode {
         )?;
 
         let mut announced = 0usize;
-        for tag in tags {
-            if let Err(error) = self.ensure_tag(&tag).await {
-                tracing::debug!(%tag, %error, "could not join publication tag");
+        for route in routes {
+            if let Err(error) = self.ensure_route(&route).await {
+                tracing::debug!(%route, %error, "could not join publication route");
                 continue;
             }
             let announcement =
@@ -456,7 +468,7 @@ impl NetworkNode {
                 .tags
                 .read()
                 .await
-                .get(&tag)
+                .get(&route)
                 .map(|joined| joined.sender.clone());
             if let Some(sender) = sender
                 && sender.broadcast(encoded).await.is_ok()
@@ -471,9 +483,13 @@ impl NetworkNode {
         })
     }
 
-    fn tags_for_object(&self, object: &VerifiedObject) -> Result<Vec<String>> {
+    fn routes_for_object(&self, object: &VerifiedObject) -> Result<Vec<String>> {
         if let ObjectPayload::TopicRoot(topic) = &object.payload {
-            return Ok(topic.tags.clone());
+            let mut routes = topic.tags.clone();
+            routes.push(TOPIC_BOOTSTRAP_ROUTE.to_string());
+            routes.sort();
+            routes.dedup();
+            return Ok(routes);
         }
         let topic_id = object
             .topic_id()
@@ -582,7 +598,8 @@ impl NetworkNode {
             .await?;
             self.record_sync_success(tag).await;
             for reference in response.objects {
-                if reference.size > MAX_ENVELOPE_BYTES
+                if !route_allows_kind(tag, reference.kind)
+                    || reference.size > MAX_ENVELOPE_BYTES
                     || self.index.is_author_blocked(&reference.author_id)?
                 {
                     continue;
@@ -639,8 +656,13 @@ impl NetworkNode {
         }
     }
 
-    async fn ingest_announcement(self: &Arc<Self>, announcement: Announcement) -> Result<()> {
-        if announcement.version != ANNOUNCEMENT_VERSION
+    async fn ingest_announcement(
+        self: &Arc<Self>,
+        route: &str,
+        announcement: Announcement,
+    ) -> Result<()> {
+        if !route_allows_kind(route, announcement.kind)
+            || announcement.version != ANNOUNCEMENT_VERSION
             || announcement.size > MAX_ENVELOPE_BYTES
             || self.index.is_author_blocked(&announcement.author_id)?
         {
@@ -928,6 +950,57 @@ mod tests {
         assert!(first >= Duration::from_millis(ANTI_ENTROPY_BASE_MS));
         assert!(first <= Duration::from_millis(ANTI_ENTROPY_BASE_MS + ANTI_ENTROPY_JITTER_MS));
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_sync_discovers_topic_without_leaking_child_content() -> TestResult {
+        let publisher_directory = tempdir()?;
+        let subscriber_directory = tempdir()?;
+        let (publisher, _) = start_test_node(publisher_directory.path()).await?;
+        let (subscriber, subscriber_index) = start_test_node(subscriber_directory.path()).await?;
+
+        let topic = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "Celadon Compass".into(),
+                description: "Find this topic without knowing its semantic route".into(),
+                tags: vec!["experiment:bootstrap-hidden".into()],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            publisher.identity.author_signing_key(),
+        )?;
+        publisher.publish(topic.clone()).await?;
+        let thread = sign_object(
+            ObjectPayload::ThreadRoot(ThreadRootV1 {
+                topic_id: topic.id.clone(),
+                title: "Opt-in child".into(),
+                body: "This must remain on the semantic route.".into(),
+                attachments: vec![],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            publisher.identity.author_signing_key(),
+        )?;
+        publisher.publish(thread.clone()).await?;
+
+        subscriber
+            .sync_peer(publisher.endpoint.addr(), TOPIC_BOOTSTRAP_ROUTE)
+            .await?;
+
+        let discovered = subscriber_index
+            .get_exact(&topic.id)?
+            .ok_or_else(|| std::io::Error::other("bootstrap topic was not discovered"))?;
+        assert_eq!(discovered.source, SourceKind::Remote);
+        assert!(subscriber_index.get_exact(&thread.id)?.is_none());
+        let page = Views::new(subscriber_index).discover(Some("celadon compass"), &[], 10)?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, topic.id);
+
+        subscriber.shutdown().await?;
+        publisher.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]
