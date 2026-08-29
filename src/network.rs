@@ -1,0 +1,617 @@
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use distributed_topic_tracker::{AutoDiscoveryGossip, RecordPublisher, TopicId};
+use ed25519_dalek::SigningKey;
+use iroh::{
+    Endpoint, EndpointId, RelayMode, address_lookup::AddrFilter, endpoint::presets,
+    protocol::Router,
+};
+use iroh_blobs::{
+    BlobsProtocol, Hash, HashAndFormat,
+    get::request::get_verified_size,
+    provider::events::{AbortReason, EventMask, EventSender, ProviderMessage, RequestMode},
+    store::fs::FsStore,
+};
+use iroh_gossip::{api::Event, net::Gossip};
+use iroh_mainline_address_lookup::DhtAddressLookup;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock};
+
+use crate::{
+    attachments::Attachments,
+    blocking::BlockedProtocol,
+    constants::{GOSSIP_ALPN, MAX_ENVELOPE_BYTES, MAX_GOSSIP_BYTES, MAX_QUERY_RESULTS, SYNC_ALPN},
+    error::{MmError, Result},
+    identity::LocalIdentity,
+    model::{ObjectKind, ObjectPayload, VerifiedObject, verify_envelope},
+    paths::AppPaths,
+    store::{Index, PutOutcome, SourceKind},
+    sync_protocol::{SyncObjectRef, SyncProtocol, SyncQuery, query_peer},
+    validation::validate_tag,
+    views::Views,
+};
+
+const ANNOUNCEMENT_VERSION: u8 = 1;
+const MAX_SYNC_PAGES_PER_NEIGHBOR: usize = 3;
+const SYNC_RETRY_DELAYS_MS: [u64; 3] = [0, 250, 1_000];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Announcement {
+    version: u8,
+    object_id: String,
+    kind: ObjectKind,
+    author_id: String,
+    created_at: DateTime<Utc>,
+    size: usize,
+    provider: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkStatus {
+    pub endpoint_id: String,
+    pub offline: bool,
+    pub started_at: DateTime<Utc>,
+    pub joined_tags: usize,
+    pub connected_tag_neighbors: usize,
+    pub sync_queries: usize,
+    pub sync_successes: usize,
+    pub indexed_objects: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishOutcome {
+    pub object_id: String,
+    pub announced_to_tags: usize,
+    pub inserted: bool,
+}
+
+pub struct NetworkNode {
+    identity: LocalIdentity,
+    index: Index,
+    endpoint: Endpoint,
+    blobs: FsStore,
+    gossip: Gossip,
+    router: Router,
+    offline: bool,
+    started_at: DateTime<Utc>,
+    tags: RwLock<HashMap<String, distributed_topic_tracker::GossipSender>>,
+    join_lock: Mutex<()>,
+    neighbors: AtomicUsize,
+    sync_queries: AtomicUsize,
+    sync_successes: AtomicUsize,
+}
+
+impl NetworkNode {
+    pub async fn start(
+        paths: &AppPaths,
+        identity: LocalIdentity,
+        index: Index,
+        offline: bool,
+    ) -> Result<Arc<Self>> {
+        let blobs = FsStore::load(&paths.blobs)
+            .await
+            .map_err(|error| MmError::internal(format!("failed to open blob store: {error}")))?;
+        let secret = identity.iroh_secret_key();
+        let mut endpoint_builder = Endpoint::builder(presets::Minimal).secret_key(secret.clone());
+        if offline {
+            endpoint_builder = endpoint_builder.relay_mode(RelayMode::Disabled);
+        } else {
+            endpoint_builder = endpoint_builder
+                .relay_mode(RelayMode::Default)
+                .address_lookup(DhtAddressLookup::builder().addr_filter(AddrFilter::relay_only()));
+        }
+        let endpoint = endpoint_builder
+            .bind()
+            .await
+            .map_err(|error| MmError::network(format!("failed to bind Iroh endpoint: {error}")))?;
+        let gossip = Gossip::builder().alpn(GOSSIP_ALPN).spawn(endpoint.clone());
+        let sync = SyncProtocol::new(index.clone());
+        let blob_protocol = BlobsProtocol::new(&blobs, Some(blob_events(index.clone())));
+        let router = Router::builder(endpoint.clone())
+            .accept(
+                GOSSIP_ALPN,
+                BlockedProtocol::new(gossip.clone(), index.clone()),
+            )
+            .accept(
+                iroh_blobs::ALPN,
+                BlockedProtocol::new(blob_protocol, index.clone()),
+            )
+            .accept(SYNC_ALPN, BlockedProtocol::new(sync, index.clone()))
+            .spawn();
+        let node = Arc::new(Self {
+            identity,
+            index,
+            endpoint,
+            blobs,
+            gossip,
+            router,
+            offline,
+            started_at: Utc::now(),
+            tags: RwLock::new(HashMap::new()),
+            join_lock: Mutex::new(()),
+            neighbors: AtomicUsize::new(0),
+            sync_queries: AtomicUsize::new(0),
+            sync_successes: AtomicUsize::new(0),
+        });
+
+        if !offline {
+            for follow in node.index.follows()? {
+                if let Some(tag) = follow.strip_prefix("tag:")
+                    && let Err(error) = node.ensure_tag(tag).await
+                {
+                    tracing::warn!(%tag, %error, "failed to restore followed tag");
+                }
+            }
+        }
+        Ok(node)
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn attachments(&self) -> Attachments {
+        Attachments::new(self.blobs.clone(), self.endpoint.clone())
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    pub async fn status(&self) -> Result<NetworkStatus> {
+        Ok(NetworkStatus {
+            endpoint_id: self.endpoint.id().to_string(),
+            offline: self.offline,
+            started_at: self.started_at,
+            joined_tags: self.tags.read().await.len(),
+            connected_tag_neighbors: self.neighbors.load(Ordering::Relaxed),
+            sync_queries: self.sync_queries.load(Ordering::Relaxed),
+            sync_successes: self.sync_successes.load(Ordering::Relaxed),
+            indexed_objects: self.index.object_count()?,
+        })
+    }
+
+    pub async fn ensure_tag(self: &Arc<Self>, tag: &str) -> Result<bool> {
+        validate_tag(tag)?;
+        if self.offline {
+            return Ok(false);
+        }
+        if self.tags.read().await.contains_key(tag) {
+            return Ok(false);
+        }
+        let _join_guard = self.join_lock.lock().await;
+        if self.tags.read().await.contains_key(tag) {
+            return Ok(false);
+        }
+
+        let rendezvous = format!("micromeet:v1:tag:{tag}");
+        let topic_id = TopicId::new(rendezvous.as_bytes());
+        let mut secret_material = b"micromeet/dtt/v1\0".to_vec();
+        secret_material.extend_from_slice(tag.as_bytes());
+        let rendezvous_secret = blake3::hash(&secret_material).as_bytes().to_vec();
+        let signing_key = SigningKey::from_bytes(&self.identity.iroh_secret_key().to_bytes());
+        let publisher = RecordPublisher::builder(topic_id, signing_key, rendezvous_secret).build();
+        let topic = self
+            .gossip
+            .subscribe_and_join_with_auto_discovery_no_wait(publisher)
+            .await
+            .map_err(|error| MmError::network(format!("tag rendezvous failed: {error}")))?;
+        let (sender, receiver) = topic
+            .split()
+            .await
+            .map_err(|error| MmError::network(format!("tag subscription failed: {error}")))?;
+        self.tags.write().await.insert(tag.to_string(), sender);
+
+        let node = Arc::clone(self);
+        let tag_owned = tag.to_string();
+        tokio::spawn(async move {
+            node.run_tag(tag_owned, receiver).await;
+        });
+        Ok(true)
+    }
+
+    async fn run_tag(
+        self: Arc<Self>,
+        tag: String,
+        mut receiver: distributed_topic_tracker::GossipReceiver,
+    ) {
+        while let Ok(event) = receiver.next().await {
+            match event {
+                Event::NeighborUp(peer) => {
+                    self.neighbors.fetch_add(1, Ordering::Relaxed);
+                    let node = Arc::clone(&self);
+                    let tag = tag.clone();
+                    tokio::spawn(async move {
+                        node.sync_peer_with_retry(peer, &tag).await;
+                    });
+                }
+                Event::NeighborDown(_) => {
+                    self.neighbors
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                            Some(value.saturating_sub(1))
+                        })
+                        .ok();
+                }
+                Event::Received(message) => {
+                    if message.content.len() > MAX_GOSSIP_BYTES {
+                        continue;
+                    }
+                    let Ok(announcement) = serde_json::from_slice::<Announcement>(&message.content)
+                    else {
+                        continue;
+                    };
+                    let node = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        if let Err(error) = node.ingest_announcement(announcement).await {
+                            tracing::debug!(%error, "announcement ingest failed");
+                        }
+                    });
+                }
+                Event::Lagged => {
+                    tracing::debug!(%tag, "tag gossip receiver lagged");
+                }
+            }
+        }
+    }
+
+    pub async fn publish(self: &Arc<Self>, object: VerifiedObject) -> Result<PublishOutcome> {
+        let tags = self.tags_for_object(&object)?;
+        let bytes = object.to_bytes()?;
+        let mut temporary = self
+            .blobs
+            .blobs()
+            .add_bytes(Bytes::from(bytes.clone()))
+            .temp_tag()
+            .await
+            .map_err(|error| {
+                MmError::internal(format!("failed to store signed object: {error}"))
+            })?;
+        let hash = temporary.hash();
+        if hash.to_hex() != object.id {
+            return Err(MmError::internal(
+                "Iroh blob hash did not match signed object ID",
+            ));
+        }
+        let pin = format!("micromeet/object/{hash}");
+        self.blobs
+            .tags()
+            .set(&pin, HashAndFormat::raw(hash))
+            .await
+            .map_err(|error| MmError::internal(format!("failed to pin signed object: {error}")))?;
+        temporary.leak();
+        let PutOutcome { inserted, .. } = self.index.put_object(
+            object.clone(),
+            SourceKind::Local,
+            Some(self.endpoint.id().to_string()),
+        )?;
+
+        let mut announced = 0usize;
+        for tag in tags {
+            if let Err(error) = self.ensure_tag(&tag).await {
+                tracing::debug!(%tag, %error, "could not join publication tag");
+                continue;
+            }
+            let announcement = Announcement {
+                version: ANNOUNCEMENT_VERSION,
+                object_id: object.id.clone(),
+                kind: object.kind(),
+                author_id: object.author_id.clone(),
+                created_at: object.created_at(),
+                size: bytes.len(),
+                provider: self.endpoint.id().to_string(),
+            };
+            let encoded = serde_json::to_vec(&announcement)?;
+            if encoded.len() > MAX_GOSSIP_BYTES {
+                return Err(MmError::limit("announcement exceeds 4 KiB"));
+            }
+            let sender = self.tags.read().await.get(&tag).cloned();
+            if let Some(sender) = sender
+                && sender.broadcast(encoded).await.is_ok()
+            {
+                announced = announced.saturating_add(1);
+            }
+        }
+        Ok(PublishOutcome {
+            object_id: object.id,
+            announced_to_tags: announced,
+            inserted,
+        })
+    }
+
+    fn tags_for_object(&self, object: &VerifiedObject) -> Result<Vec<String>> {
+        if let ObjectPayload::TopicRoot(topic) = &object.payload {
+            return Ok(topic.tags.clone());
+        }
+        let topic_id = object
+            .topic_id()
+            .ok_or_else(|| MmError::invalid("object has no topic route"))?;
+        let topic = self
+            .index
+            .get_exact(topic_id)?
+            .ok_or_else(|| MmError::not_found("object topic is not known"))?;
+        let ObjectPayload::TopicRoot(topic) = topic.object.payload else {
+            return Err(MmError::invalid("object topic ID is not a topic"));
+        };
+        Ok(topic.tags)
+    }
+
+    async fn sync_peer_with_retry(self: &Arc<Self>, peer: EndpointId, tag: &str) {
+        for (attempt, delay_ms) in SYNC_RETRY_DELAYS_MS.into_iter().enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            match self.sync_peer(peer, tag).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::debug!(
+                        %peer,
+                        %error,
+                        attempt = attempt + 1,
+                        "neighbor history sync attempt failed"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn sync_peer(self: &Arc<Self>, peer: EndpointId, tag: &str) -> Result<()> {
+        if self.index.is_endpoint_blocked(&peer.to_string())? {
+            return Err(MmError::blocked("neighbor endpoint is blocked"));
+        }
+        let mut before_cursor = None;
+        for _ in 0..MAX_SYNC_PAGES_PER_NEIGHBOR {
+            self.sync_queries.fetch_add(1, Ordering::Relaxed);
+            let response = query_peer(
+                &self.endpoint,
+                peer,
+                &SyncQuery {
+                    tag: Some(tag.to_string()),
+                    topic_id: None,
+                    thread_id: None,
+                    before_cursor,
+                    limit: MAX_QUERY_RESULTS,
+                },
+            )
+            .await?;
+            self.sync_successes.fetch_add(1, Ordering::Relaxed);
+            for reference in response.objects {
+                if reference.size > MAX_ENVELOPE_BYTES
+                    || self.index.is_author_blocked(&reference.author_id)?
+                {
+                    continue;
+                }
+                if let Err(error) = self.ingest_ref(peer, Some(reference)).await {
+                    tracing::debug!(%peer, %error, "failed to ingest peer object");
+                }
+            }
+            let Some(next) = response.next_cursor else {
+                break;
+            };
+            before_cursor = Some(next);
+        }
+        Ok(())
+    }
+
+    async fn ingest_announcement(self: &Arc<Self>, announcement: Announcement) -> Result<()> {
+        if announcement.version != ANNOUNCEMENT_VERSION
+            || announcement.size > MAX_ENVELOPE_BYTES
+            || self.index.is_author_blocked(&announcement.author_id)?
+        {
+            return Ok(());
+        }
+        let provider: EndpointId = announcement
+            .provider
+            .parse()
+            .map_err(|_| MmError::invalid("announcement provider is invalid"))?;
+        if self.index.is_endpoint_blocked(&announcement.provider)? {
+            return Ok(());
+        }
+        self.ingest_ref(
+            provider,
+            Some(SyncObjectRef {
+                object_id: announcement.object_id,
+                kind: announcement.kind,
+                author_id: announcement.author_id,
+                created_at: announcement.created_at,
+                size: announcement.size,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn ingest_ref(
+        self: &Arc<Self>,
+        provider: EndpointId,
+        expected: Option<SyncObjectRef>,
+    ) -> Result<bool> {
+        let object_id = expected
+            .as_ref()
+            .map(|value| value.object_id.clone())
+            .ok_or_else(|| MmError::invalid("missing object reference"))?;
+        let mut work = vec![FetchWork::Fetch {
+            object_id,
+            expected,
+        }];
+        let mut seen = HashSet::new();
+        let mut inserted_any = false;
+        while let Some(item) = work.pop() {
+            if work.len() > 16 {
+                return Err(MmError::limit("object dependency chain is too deep"));
+            }
+            match item {
+                FetchWork::Fetch {
+                    object_id,
+                    expected,
+                } => {
+                    if self.index.get_exact(&object_id)?.is_some()
+                        || !seen.insert(object_id.clone())
+                    {
+                        continue;
+                    }
+                    let object = self.fetch_verified(provider, &object_id).await?;
+                    if let Some(expected) = expected
+                        && (object.kind() != expected.kind
+                            || object.author_id != expected.author_id
+                            || object.id != expected.object_id)
+                    {
+                        return Err(MmError::invalid(
+                            "fetched object does not match its announcement",
+                        ));
+                    }
+                    let dependency = match &object.payload {
+                        ObjectPayload::TopicRoot(_) => None,
+                        ObjectPayload::ThreadRoot(thread) => Some(thread.topic_id.clone()),
+                        ObjectPayload::Post(post) => Some(post.thread_id.clone()),
+                        ObjectPayload::ThreadState(state) => Some(state.thread_id.clone()),
+                    };
+                    work.push(FetchWork::Insert(Box::new(object)));
+                    if let Some(dependency) = dependency
+                        && self.index.get_exact(&dependency)?.is_none()
+                    {
+                        work.push(FetchWork::Fetch {
+                            object_id: dependency,
+                            expected: None,
+                        });
+                    }
+                }
+                FetchWork::Insert(object) => {
+                    let object = *object;
+                    let outcome = self.index.put_object(
+                        object.clone(),
+                        SourceKind::Remote,
+                        Some(provider.to_string()),
+                    )?;
+                    if outcome.inserted {
+                        self.blobs
+                            .tags()
+                            .set(
+                                format!("micromeet/object/{}", object.id),
+                                HashAndFormat::raw(Hash::from_str(&object.id).map_err(|_| {
+                                    MmError::invalid("object ID is not a blob hash")
+                                })?),
+                            )
+                            .await
+                            .map_err(|error| {
+                                MmError::internal(format!("failed to pin remote object: {error}"))
+                            })?;
+                        inserted_any = true;
+                    }
+                }
+            }
+        }
+        Ok(inserted_any)
+    }
+
+    async fn fetch_verified(
+        &self,
+        provider: EndpointId,
+        object_id: &str,
+    ) -> Result<VerifiedObject> {
+        if self.index.is_endpoint_blocked(&provider.to_string())? {
+            return Err(MmError::blocked("object provider endpoint is blocked"));
+        }
+        let hash = Hash::from_str(object_id)
+            .map_err(|_| MmError::invalid("announced object ID is not a blob hash"))?;
+        let connection = self
+            .endpoint
+            .connect(provider, iroh_blobs::ALPN)
+            .await
+            .map_err(|error| MmError::network(format!("blob provider unavailable: {error}")))?;
+        let (size, _) = get_verified_size(&connection, &hash)
+            .await
+            .map_err(|error| MmError::network(format!("blob size verification failed: {error}")))?;
+        if size > MAX_ENVELOPE_BYTES as u64 {
+            return Err(MmError::limit("remote signed object exceeds 128 KiB"));
+        }
+        self.blobs
+            .remote()
+            .fetch(connection, hash)
+            .await
+            .map_err(|error| MmError::network(format!("signed object fetch failed: {error}")))?;
+        let bytes =
+            self.blobs.blobs().get_bytes(hash).await.map_err(|error| {
+                MmError::internal(format!("signed object read failed: {error}"))
+            })?;
+        let object = verify_envelope(&bytes)?;
+        if object.id != object_id {
+            return Err(MmError::invalid("fetched object hash is inconsistent"));
+        }
+        Ok(object)
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        self.router
+            .shutdown()
+            .await
+            .map_err(|error| MmError::internal(format!("Iroh shutdown failed: {error}")))?;
+        Ok(())
+    }
+}
+
+enum FetchWork {
+    Fetch {
+        object_id: String,
+        expected: Option<SyncObjectRef>,
+    },
+    Insert(Box<VerifiedObject>),
+}
+
+fn blob_events(index: Index) -> EventSender {
+    let mask = EventMask {
+        get: RequestMode::Intercept,
+        ..EventMask::DEFAULT
+    };
+    let (sender, mut receiver) = EventSender::channel(32, mask);
+    tokio::spawn(async move {
+        while let Some(message) = receiver.recv().await {
+            if let ProviderMessage::GetRequestReceived(request) = message {
+                let allowed = request.request.ranges.is_blob()
+                    && matches!(
+                        blob_is_visible(&index, &request.request.hash.to_hex().to_string()),
+                        Ok(true)
+                    );
+                let decision = if allowed {
+                    Ok(())
+                } else {
+                    Err(AbortReason::Permission)
+                };
+                request.tx.send(decision).await.ok();
+            }
+        }
+    });
+    sender
+}
+
+fn blob_is_visible(index: &Index, hash: &str) -> Result<bool> {
+    let visible = Views::new(index.clone()).visible_object_ids()?;
+    if index.get_exact(hash)?.is_some() {
+        return Ok(visible.contains(hash));
+    }
+    let mut referenced = false;
+    for stored in index.all_objects()? {
+        if stored
+            .object
+            .payload
+            .attachments()
+            .iter()
+            .any(|attachment| attachment.hash == hash)
+        {
+            referenced = true;
+            if visible.contains(&stored.object.id) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(!referenced)
+}
