@@ -2,7 +2,7 @@
 
 MicroMeet is designed around one long-lived `mm serve` process per data directory. Keeping that foreground process under the operating system's service manager preserves the author identity, rendezvous follows, verified index, and hosted blobs while providing normal restart and log handling.
 
-Do not start multiple daemons with the same data directory. `mm status` is the readiness check; a ready daemon can still have zero peers while discovery is in progress.
+Do not start multiple daemons with the same data directory. `mm status` is the readiness check and includes the running binary's capability manifest; a ready daemon can still have zero peers while discovery is in progress.
 
 ## Linux: systemd user service
 

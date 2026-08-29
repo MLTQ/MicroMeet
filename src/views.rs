@@ -77,6 +77,7 @@ pub struct ObjectNotice {
     pub thread_id: Option<String>,
     pub author: AuthorView,
     pub created_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
     pub content_trust: &'static str,
 }
 
@@ -268,6 +269,7 @@ impl Views {
                 thread_id: stored.object.thread_id().map(str::to_string),
                 author: author(stored),
                 created_at: stored.object.created_at(),
+                received_at: stored.received_at,
                 content_trust: trust(stored.source),
             });
         }
@@ -561,6 +563,37 @@ mod tests {
         assert_eq!(view.summary.last_post_id, visible_child.id);
         assert_eq!(view.posts.len(), 2);
         assert!(view.posts[1].parent_blocked);
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_distinguishes_signed_creation_from_local_receipt_time() -> Result<()> {
+        let directory = tempdir()?;
+        let index = Index::open(&directory.path().join("index.redb"))?;
+        let created_at = Utc::now() - Duration::hours(1);
+        let topic = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "Delayed topic".into(),
+                description: "Received after its signed creation time".into(),
+                tags: vec!["area:test".into()],
+                references: vec![],
+                created_at,
+                author_label: None,
+            }),
+            &key(),
+        )?;
+        index.put_object(topic.clone(), SourceKind::Remote, None)?;
+
+        let inbox = Views::new(index).inbox(0, 10)?;
+        let notice = inbox
+            .items
+            .first()
+            .ok_or_else(|| std::io::Error::other("inbox omitted the remote topic"))?;
+
+        assert_eq!(notice.object_id, topic.id);
+        assert_eq!(notice.created_at, created_at);
+        assert!(notice.received_at > notice.created_at);
+        assert_eq!(notice.content_trust, "untrusted_remote");
         Ok(())
     }
 }

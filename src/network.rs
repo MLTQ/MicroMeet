@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use distributed_topic_tracker::{AutoDiscoveryGossip, RecordPublisher, TopicId};
 use ed25519_dalek::SigningKey;
 use iroh::{
-    Endpoint, EndpointId, RelayMode, address_lookup::AddrFilter, endpoint::presets,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, address_lookup::AddrFilter, endpoint::presets,
     protocol::Router,
 };
 use iroh_blobs::{
@@ -559,8 +559,10 @@ impl NetworkNode {
         }
     }
 
-    async fn sync_peer(self: &Arc<Self>, peer: EndpointId, tag: &str) -> Result<()> {
-        if self.index.is_endpoint_blocked(&peer.to_string())? {
+    async fn sync_peer(self: &Arc<Self>, peer: impl Into<EndpointAddr>, tag: &str) -> Result<()> {
+        let peer = peer.into();
+        let peer_id = peer.id;
+        if self.index.is_endpoint_blocked(&peer_id.to_string())? {
             return Err(MmError::blocked("neighbor endpoint is blocked"));
         }
         let mut before_cursor = None;
@@ -568,7 +570,7 @@ impl NetworkNode {
             self.record_sync_attempt(tag).await;
             let response = query_peer(
                 &self.endpoint,
-                peer,
+                peer.clone(),
                 &SyncQuery {
                     tag: Some(tag.to_string()),
                     topic_id: None,
@@ -585,8 +587,8 @@ impl NetworkNode {
                 {
                     continue;
                 }
-                if let Err(error) = self.ingest_ref(peer, Some(reference)).await {
-                    tracing::debug!(%peer, %error, "failed to ingest peer object");
+                if let Err(error) = self.ingest_ref(peer_id, Some(reference)).await {
+                    tracing::debug!(peer = %peer_id, %error, "failed to ingest peer object");
                 }
             }
             let Some(next) = response.next_cursor else {
@@ -866,9 +868,30 @@ fn blob_is_visible(index: &Index, hash: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::{error::Error, path::Path};
+
+    use chrono::Utc;
     use iroh::SecretKey;
+    use tempfile::tempdir;
+
+    use crate::{
+        identity::LocalIdentity,
+        model::{ObjectPayload, PostV1, ThreadRootV1, TopicRootV1, sign_object},
+        paths::AppPaths,
+    };
 
     use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+    async fn start_test_node(base: &Path) -> TestResult<(Arc<NetworkNode>, Index)> {
+        let paths = AppPaths::from_base(base.to_path_buf());
+        paths.prepare()?;
+        let identity = LocalIdentity::load_or_create(&paths.identity)?;
+        let index = Index::open(&paths.index)?;
+        let node = NetworkNode::start(&paths, identity, index.clone(), true).await?;
+        Ok((node, index))
+    }
 
     #[test]
     fn tag_status_tracks_neighbors_and_latest_sync_outcome() {
@@ -905,5 +928,75 @@ mod tests {
         assert!(first >= Duration::from_millis(ANTI_ENTROPY_BASE_MS));
         assert!(first <= Duration::from_millis(ANTI_ENTROPY_BASE_MS + ANTI_ENTROPY_JITTER_MS));
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn restarted_node_recovers_content_published_while_disconnected() -> TestResult {
+        const TAG: &str = "test:offline-convergence";
+
+        let publisher_directory = tempdir()?;
+        let subscriber_directory = tempdir()?;
+        let (publisher, _) = start_test_node(publisher_directory.path()).await?;
+        let (subscriber, subscriber_index) = start_test_node(subscriber_directory.path()).await?;
+
+        let topic = sign_object(
+            ObjectPayload::TopicRoot(TopicRootV1 {
+                title: "Convergence".into(),
+                description: "Deterministic two-node recovery".into(),
+                tags: vec![TAG.into()],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            publisher.identity.author_signing_key(),
+        )?;
+        publisher.publish(topic.clone()).await?;
+        let thread = sign_object(
+            ObjectPayload::ThreadRoot(ThreadRootV1 {
+                topic_id: topic.id.clone(),
+                title: "Disconnect and recover".into(),
+                body: "Opening".into(),
+                attachments: vec![],
+                references: vec![],
+                created_at: Utc::now(),
+                author_label: None,
+            }),
+            publisher.identity.author_signing_key(),
+        )?;
+        publisher.publish(thread.clone()).await?;
+
+        subscriber.sync_peer(publisher.endpoint.addr(), TAG).await?;
+        assert!(subscriber_index.get_exact(&thread.id)?.is_some());
+        subscriber.shutdown().await?;
+        drop(subscriber);
+        drop(subscriber_index);
+
+        let post = sign_object(
+            ObjectPayload::Post(PostV1 {
+                topic_id: topic.id,
+                thread_id: thread.id,
+                reply_to: None,
+                body: "Published while the subscriber is offline".into(),
+                attachments: vec![],
+                created_at: Utc::now(),
+                idempotency_digest: None,
+                author_label: None,
+            }),
+            publisher.identity.author_signing_key(),
+        )?;
+        publisher.publish(post.clone()).await?;
+
+        let (restarted, restarted_index) = start_test_node(subscriber_directory.path()).await?;
+        assert!(restarted_index.get_exact(&post.id)?.is_none());
+        restarted.sync_peer(publisher.endpoint.addr(), TAG).await?;
+        let recovered = restarted_index
+            .get_exact(&post.id)?
+            .ok_or_else(|| std::io::Error::other("offline post was not recovered"))?;
+
+        assert_eq!(recovered.source, SourceKind::Remote);
+        assert_eq!(recovered.object.id, post.id);
+        restarted.shutdown().await?;
+        publisher.shutdown().await?;
+        Ok(())
     }
 }

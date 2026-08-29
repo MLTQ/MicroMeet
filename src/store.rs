@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     blocking::{BlockKind, BlockRule, storage_key},
-    constants::{MAX_INDEX_OBJECTS, MAX_OBJECTS_PER_AUTHOR},
+    constants::{MAX_INDEX_OBJECTS, MAX_OBJECTS_PER_AUTHOR, MAX_REMOTE_INDEX_OBJECTS},
     error::{MmError, Result},
     model::{ObjectKind, ObjectPayload, VerifiedObject},
 };
@@ -112,12 +112,14 @@ impl Index {
                 "idempotency key is already assigned to another post",
             ));
         }
-        if self.object_count()? >= MAX_INDEX_OBJECTS {
-            return Err(MmError::limit("local object index is full"));
-        }
-        let author_count = self
-            .all_objects()?
-            .into_iter()
+        let objects = self.all_objects()?;
+        let remote_count = objects
+            .iter()
+            .filter(|stored| stored.source == SourceKind::Remote)
+            .count() as u64;
+        enforce_object_capacity(source, objects.len() as u64, remote_count)?;
+        let author_count = objects
+            .iter()
             .filter(|stored| stored.object.author_id == object.author_id)
             .count();
         if author_count >= MAX_OBJECTS_PER_AUTHOR {
@@ -406,6 +408,18 @@ fn idempotency_digest(object: &VerifiedObject) -> Option<&str> {
     }
 }
 
+fn enforce_object_capacity(source: SourceKind, total: u64, remote: u64) -> Result<()> {
+    if total >= MAX_INDEX_OBJECTS {
+        return Err(MmError::limit("local object index is full"));
+    }
+    if source == SourceKind::Remote && remote >= MAX_REMOTE_INDEX_OBJECTS {
+        return Err(MmError::limit(
+            "remote object index is full; local capacity remains reserved",
+        ));
+    }
+    Ok(())
+}
+
 fn db_error(error: impl std::fmt::Display) -> MmError {
     MmError::internal(format!("local index error: {error}"))
 }
@@ -480,6 +494,35 @@ mod tests {
         )?;
         index.put_object(post, SourceKind::Local, None)?;
         assert_eq!(index.object_count()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_capacity_reserves_headroom_for_local_objects() -> Result<()> {
+        let error = enforce_object_capacity(
+            SourceKind::Remote,
+            MAX_REMOTE_INDEX_OBJECTS,
+            MAX_REMOTE_INDEX_OBJECTS,
+        )
+        .err()
+        .ok_or_else(|| std::io::Error::other("remote limit was not enforced"))?;
+        assert_eq!(error.code, crate::error::ErrorCode::LimitExceeded);
+        assert!(
+            enforce_object_capacity(
+                SourceKind::Local,
+                MAX_REMOTE_INDEX_OBJECTS,
+                MAX_REMOTE_INDEX_OBJECTS,
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_object_capacity(
+                SourceKind::Local,
+                MAX_INDEX_OBJECTS,
+                MAX_REMOTE_INDEX_OBJECTS,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

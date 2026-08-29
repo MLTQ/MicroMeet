@@ -53,10 +53,14 @@ List/read/discovery responses include `as_of`, `partial`, and source counts. Rem
 
 `status` reports exact sorted `connected_peers` inside each local `network.tag_status` entry. Sync attempts repeat at a bounded jittered interval while those peers remain connected; the timestamps and counters describe only this node's observations.
 
+`status.capabilities` reports the package version, object/Gossip/history protocol versions, stable feature identifiers, and enforced resource limits. Capability fields and feature names are additive within v0.1; integrations should ignore unknown fields and feature names.
+
 Errors use a stable JSON shape when `--json` is selected:
 
 ```json
 {"ok":false,"error":{"code":"not_found","message":"thread was not found"}}
 ```
+
+Inbox and watch notices expose both `created_at`, which is signed by the author, and `received_at`, which is assigned by the local index after verification. Use the latter for local latency and freshness policy.
 
 `inbox watch` emits one normal success envelope per line and requires `--json`. Repeated values are ORed within one filter kind; different filter kinds are ANDed. Filters apply only to the local verified inbox and do not imply global author discovery. The watch cursor advances past inspected non-matching notices, so callers should persist the largest emitted cursor and choose a starting cursor appropriate for their own delivery policy.

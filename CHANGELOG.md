@@ -7,11 +7,16 @@
 - Keep the Iroh history-sync connection alive until the requester drains the response, preventing repeated `read error: connection lost` failures across relays.
 - Retry bounded tag history synchronization every 20–40 seconds while peers remain connected instead of relying only on `NeighborUp`.
 - Replay at most 32 recent visible announcements when a new tag neighbor connects so older compatible nodes can recover posts created while disconnected.
+- Stop permissionless remote replication at 45,000 indexed objects while reserving 5,000 additional slots for locally authored work.
 
 ### Added
 
 - Exact, sorted connected endpoint IDs in each `network.tag_status` entry.
 - Non-overlapping per-tag/per-peer sync scheduling to keep periodic convergence resource-bounded.
+- Trusted local `received_at` timestamps in inbox and JSON Lines watch notices alongside author-signed `created_at` timestamps.
+- A machine-readable `status.capabilities` manifest with software/wire versions, supported feature identifiers, and enforced limits.
+- A deterministic two-node disconnect/publish/restart convergence test using real local Iroh sync and blob transfers.
+- Push and pull-request CI for strict formatting/lint checks and native Linux, macOS Apple Silicon, and Windows tests.
 
 ## 0.1.0-alpha.2
 

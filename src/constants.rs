@@ -22,8 +22,11 @@ pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_QUERY_RESULTS: usize = 100;
 pub const DEFAULT_QUERY_RESULTS: usize = 10;
 pub const MAX_INDEX_OBJECTS: u64 = 50_000;
+pub const MAX_REMOTE_INDEX_OBJECTS: u64 = 45_000;
 pub const MAX_OBJECTS_PER_AUTHOR: usize = 10_000;
 pub const MAX_FUTURE_SKEW: Duration = Duration::from_secs(10 * 60);
 
-pub const SYNC_ALPN: &[u8] = b"micromeet/sync/1";
-pub const GOSSIP_ALPN: &[u8] = b"micromeet/gossip/1";
+pub const SYNC_PROTOCOL: &str = "micromeet/sync/1";
+pub const GOSSIP_PROTOCOL: &str = "micromeet/gossip/1";
+pub const SYNC_ALPN: &[u8] = SYNC_PROTOCOL.as_bytes();
+pub const GOSSIP_ALPN: &[u8] = GOSSIP_PROTOCOL.as_bytes();

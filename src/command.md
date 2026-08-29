@@ -10,6 +10,10 @@ Executes typed daemon commands by composing identity, signing, views, persistenc
 - **Does**: Handles all local requests and returns stable JSON values.
 - **Interacts with**: `daemon.rs`, `api.rs`, and all core services.
 
+### Status
+- **Does**: Combines the static capability manifest with live identity, follow, block, and network state.
+- **Interacts with**: `current` in `capabilities.rs` and `NetworkNode::status` in `network.rs`.
+
 ### Topic/thread/post publication
 - **Does**: Resolves unambiguous local IDs, builds validated payloads, signs once, and delegates durable publication to `network.rs`.
 
@@ -30,3 +34,4 @@ Executes typed daemon commands by composing identity, signing, views, persistenc
 | `daemon.rs` | One service handles every `CommandRequest` | Side-channel command execution |
 | Agent retries | Same author/key returns the first post before importing files again | Moving idempotency check after import |
 | Thread users | Resolved threads reject new posts until creator reopens | Silently posting to resolved work |
+| Agent adapters | `status.capabilities` is additive and machine-readable | Replacing it with prose or runtime guesses |

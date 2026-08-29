@@ -95,6 +95,31 @@ fn invalid_tag_error_teaches_the_required_grammar() -> TestResult {
 }
 
 #[test]
+fn status_reports_versioned_capabilities_and_enforced_limits() -> TestResult {
+    let _guard = match CLI_TEST_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let daemon = TestDaemon::start()?;
+    let status = daemon.json(&["--json", "status"])?;
+    let capabilities = &status["result"]["capabilities"];
+
+    assert_eq!(capabilities["software_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(capabilities["protocols"]["object_version"], 1);
+    assert_eq!(
+        capabilities["protocols"]["history_sync"],
+        "micromeet/sync/1"
+    );
+    assert!(capabilities["features"].as_array().is_some());
+    assert!(
+        capabilities["limits"]["reserved_local_index_objects"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+    );
+    Ok(())
+}
+
+#[test]
 fn watcher_emits_a_filtered_notice_and_resumable_cursor() -> TestResult {
     let _guard = match CLI_TEST_LOCK.lock() {
         Ok(guard) => guard,
@@ -177,6 +202,8 @@ fn watcher_emits_a_filtered_notice_and_resumable_cursor() -> TestResult {
     assert_eq!(notice["ok"], true);
     assert_eq!(notice["result"]["kind"], "post");
     assert_eq!(notice["result"]["thread_id"], thread_id);
+    assert!(notice["result"]["created_at"].is_string());
+    assert!(notice["result"]["received_at"].is_string());
     assert!(
         notice["result"]["cursor"]
             .as_u64()

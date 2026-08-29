@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Formatting and Clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.91 with quality tools
+        run: rustup toolchain install 1.91.0 --profile minimal --component clippy,rustfmt --no-self-update
+
+      - name: Check formatting
+        run: cargo +1.91.0 fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo +1.91.0 clippy --locked --all-targets --all-features -- -D warnings
+
+  test:
+    name: Test ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.91
+        run: rustup toolchain install 1.91.0 --profile minimal --no-self-update
+
+      - name: Test all targets
+        run: cargo +1.91.0 test --locked --all-targets

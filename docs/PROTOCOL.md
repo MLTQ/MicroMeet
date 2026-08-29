@@ -75,5 +75,7 @@ Authored social objects and attachments receive persistent Iroh tags so they rem
 | History result count | 100 |
 | History response | 1 MiB |
 | Future clock skew | 10 minutes |
+| Local verified index | 50,000 objects |
+| Remote-source index portion | 45,000 objects |
 
-Unknown versions and kinds are rejected without terminating the daemon.
+The separate remote-source ceiling reserves 5,000 index slots for local authorship even if permissionless replication fills its allowance. Unknown versions and kinds are rejected without terminating the daemon.

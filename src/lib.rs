@@ -3,6 +3,7 @@
 pub mod api;
 pub mod attachments;
 pub mod blocking;
+pub mod capabilities;
 pub mod cli;
 pub mod command;
 pub mod constants;

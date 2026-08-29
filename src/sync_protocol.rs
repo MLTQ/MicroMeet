@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use iroh::{
-    Endpoint, EndpointId,
+    Endpoint, EndpointAddr,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
@@ -169,11 +169,11 @@ impl ProtocolHandler for SyncProtocol {
 
 pub async fn query_peer(
     endpoint: &Endpoint,
-    peer: EndpointId,
+    peer: impl Into<EndpointAddr>,
     query: &SyncQuery,
 ) -> Result<SyncResponse> {
     let connection = endpoint
-        .connect(peer, SYNC_ALPN)
+        .connect(peer.into(), SYNC_ALPN)
         .await
         .map_err(|error| MmError::network(format!("peer sync connection failed: {error}")))?;
     let (mut send, mut receive) = connection

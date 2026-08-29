@@ -23,13 +23,15 @@ Implements MicroMeet's bounded peer history protocol. It exchanges only recent i
 - **Tested edge**: References from unrelated semantic tags are excluded before replay.
 
 ### `query_peer`
-- **Does**: Performs one bounded ALPN request and validates response count/size before use.
+- **Does**: Performs one bounded ALPN request to a resolvable endpoint ID or exact endpoint address and validates response count/size before use.
+- **Rationale**: Production callers may resolve by endpoint ID while deterministic tests can supply direct local transport addresses.
 
 ## Contracts
 
 | Dependent | Expects | Breaking changes |
 |---|---|---|
 | `network.rs` | References remain untrusted until blob hash/signature verification; replay uses the same visibility query as catch-up | Treating hints as records or duplicating route filtering |
+| Deterministic tests | A direct endpoint address avoids DHT and relay dependencies | Restricting queries to unresolved endpoint IDs |
 | Remote peers | `micromeet/sync/1` uses the documented JSON schema | In-place schema reinterpretation |
 | Blocking policy | Locally blocked content is not intentionally served | Removing blocked-root filtering |
 | Iroh transport | Server waits for requester connection closure after finishing a response | Returning while final response bytes are still in flight |

@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::{
     api::{CommandRequest, FollowKind, PublicationView},
     blocking::{BlockKind, BlockRule},
+    capabilities::{self, CapabilitiesView},
     error::{MmError, Result},
     identity::LocalIdentity,
     model::{
@@ -28,6 +29,7 @@ pub struct CommandService {
 
 #[derive(Debug, Serialize)]
 struct StatusView {
+    capabilities: CapabilitiesView,
     network: crate::network::NetworkStatus,
     identity: crate::identity::IdentityView,
     follows: Vec<String>,
@@ -55,6 +57,7 @@ impl CommandService {
     pub async fn execute(&self, request: CommandRequest) -> Result<serde_json::Value> {
         match request {
             CommandRequest::Status => value(StatusView {
+                capabilities: capabilities::current(),
                 network: self.node.status().await?,
                 identity: self.identity.view(),
                 follows: self.index.follows()?,

@@ -31,6 +31,10 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 - **Rationale**: Reply parents may remain missing in a deliberately partial view.
 - **Implementation note**: Dependency work is depth-bounded and large verified-object queue entries use indirection to keep the worker state compact.
 
+### Deterministic convergence test
+- **Does**: Starts two direct local nodes, synchronizes roots, stops one node, publishes while it is absent, restarts it with the same data directory, and verifies history recovery.
+- **Rationale**: Protects the offline-post regression without depending on public DHT records, relays, or timing.
+
 ### `NetworkStatus`
 - **Does**: Reports local endpoint, aggregate neighbor/sync/object state, and deterministic per-tag peer IDs/counts plus last sync attempt/success/error details.
 - **Rationale**: Operators can distinguish an idle tag from a failed or recently successful sync without treating status as a global delivery claim.
@@ -45,3 +49,4 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 | Blocking | Blocked authors/providers are skipped and every ALPN is endpoint-wrapped | Adding an unwrapped ALPN |
 | Agent diagnostics | Per-tag status is local observation, sorted by semantic tag, with sorted current peer IDs | Removing timestamps/errors/peer IDs or claiming global state |
 | Resource bounds | One sync per tag-peer can be in flight; replay and history pages are capped | Unbounded retry tasks, replay floods, or full-history scans per tick |
+| Regression suite | Direct endpoint addresses exercise the same sync and blob-ingestion path as discovered peers | Replacing recovery with index copying or mocks |
