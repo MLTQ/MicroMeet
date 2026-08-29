@@ -2,13 +2,17 @@
 
 ## Purpose
 
-Defines the public `mm` command grammar, bounded stdin handling, local request translation, JSON/human output, and process exit behavior. It performs no networking beyond calling local IPC.
+Defines the public `mm` command grammar, bounded stdin handling, local request translation, JSON/human output, process exit behavior, and delegation to the local inbox watcher. It performs no networking beyond calling local IPC.
 
 ## Components
 
 ### `Cli` and subcommands
-- **Does**: Implements serve, identity, discovery, topic, thread, post, follow, inbox, block, and blob-fetch shapes documented in `docs/CLI.md`.
+- **Does**: Implements serve, identity, discovery, topic, thread, post, follow, inbox/watch, block, and blob-fetch shapes documented in `docs/CLI.md`.
 - **Interacts with**: `MICROMEET_DATA_DIR` provides a cross-platform integration-friendly default override.
+
+### Inbox watch delegation
+- **Does**: Converts repeatable CLI filters into exact sets and runs `watch.rs` locally instead of adding a daemon command.
+- **Rationale**: Preserves the bounded v1 RPC API and keeps notification presentation out of the daemon.
 
 ### `into_request`
 - **Does**: Converts presentation-oriented Clap structures into the stable typed daemon API.

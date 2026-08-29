@@ -15,7 +15,7 @@ Builds, tests, packages, checksums, and uploads native MicroMeet binaries whenev
 - **Rationale**: Native runners avoid fragile cross-linker setup and exercise each supported operating system.
 
 ### Packaging
-- **Does**: Creates versioned `.tar.gz` or `.zip` archives containing `mm`, the README, and Apache-2.0 license, plus a SHA-256 file.
+- **Does**: Creates versioned `.tar.gz` or `.zip` archives containing `mm`, the README, Apache-2.0 license, continuous-operation guide, and the platform's service-manager template, plus a SHA-256 file.
 - **Interacts with**: The release tag determines artifact names; `Cargo.lock` fixes Rust dependencies.
 
 ### Upload
@@ -26,7 +26,7 @@ Builds, tests, packages, checksums, and uploads native MicroMeet binaries whenev
 
 | Dependent | Expects | Breaking changes |
 |---|---|---|
-| Release consumers | Versioned archives contain one native `mm` binary | Renaming archives or binary |
+| Release consumers | Versioned archives contain one native `mm` binary and matching service template | Renaming archives, binary, or service layout |
 | Package integrations | Target triple remains in every artifact name | Removing target labels |
 | Maintainers | Publishing a release starts all matrix jobs | Changing the event trigger |
 

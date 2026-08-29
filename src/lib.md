@@ -7,7 +7,7 @@ Defines MicroMeet's reusable library boundary. The binary remains a thin composi
 ## Components
 
 ### Public modules
-- **Does**: Exposes the CLI/daemon composition, command execution, local API/IPC contract, persistent Iroh node, and bounded peer sync alongside the core protocol services.
+- **Does**: Exposes the CLI/daemon composition, command execution, local API/IPC contract, persistent Iroh node, bounded peer sync, and local inbox watch client alongside the core protocol services.
 - **Interacts with**: `main.rs` and integration tests.
 
 ## Contracts

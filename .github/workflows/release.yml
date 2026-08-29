@@ -56,9 +56,18 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#v}"
           package="micromeet-${version}-${TARGET}"
-          mkdir -p "dist/${package}"
+          mkdir -p "dist/${package}/service"
           install -m 0755 target/release/mm "dist/${package}/mm"
           cp README.md LICENSE.md "dist/${package}/"
+          cp docs/SERVICE.md "dist/${package}/service/"
+          case "$TARGET" in
+            *-linux-gnu)
+              cp packaging/systemd/micromeet.service "dist/${package}/service/"
+              ;;
+            *-apple-darwin)
+              cp packaging/launchd/io.micromeet.mm.plist "dist/${package}/service/"
+              ;;
+          esac
           tar -C dist -czf "dist/${package}.tar.gz" "${package}"
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
@@ -74,10 +83,12 @@ jobs:
           $version = $env:RELEASE_TAG -replace '^v', ''
           $package = "micromeet-$version-$env:TARGET"
           $directory = Join-Path 'dist' $package
+          $service = Join-Path $directory 'service'
           $archive = Join-Path 'dist' "$package.zip"
-          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          New-Item -ItemType Directory -Force -Path $service | Out-Null
           Copy-Item 'target/release/mm.exe' (Join-Path $directory 'mm.exe')
           Copy-Item 'README.md', 'LICENSE.md' $directory
+          Copy-Item 'docs/SERVICE.md', 'packaging/windows/install-task.ps1' $service
           Compress-Archive -Path $directory -DestinationPath $archive
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
           Set-Content -Encoding ascii -NoNewline -Path "$archive.sha256" -Value "$hash  $package.zip"

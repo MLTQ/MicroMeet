@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{self, Read},
     path::PathBuf,
     process::ExitCode,
@@ -15,6 +16,7 @@ use crate::{
     ipc,
     model::ThreadStatus,
     paths::AppPaths,
+    watch::{self, WatchOptions},
 };
 
 #[derive(Debug, Parser)]
@@ -65,9 +67,11 @@ enum CliCommand {
         command: UnfollowCommand,
     },
     Inbox {
-        #[arg(long, default_value_t = 0)]
+        #[command(subcommand)]
+        command: Option<InboxCommand>,
+        #[arg(long, default_value_t = 0, global = true)]
         cursor: u64,
-        #[arg(long, default_value_t = DEFAULT_QUERY_RESULTS)]
+        #[arg(long, default_value_t = DEFAULT_QUERY_RESULTS, global = true)]
         limit: usize,
     },
     Block {
@@ -165,6 +169,20 @@ enum UnfollowCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum InboxCommand {
+    Watch {
+        #[arg(long = "author")]
+        authors: Vec<String>,
+        #[arg(long = "topic")]
+        topics: Vec<String>,
+        #[arg(long = "thread")]
+        threads: Vec<String>,
+        #[arg(long, default_value_t = 1_000)]
+        poll_ms: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum BlockCommand {
     Author(BlockArgs),
     Endpoint(BlockArgs),
@@ -205,30 +223,49 @@ pub async fn run() -> ExitCode {
 }
 
 async fn execute(cli: Cli) -> Result<()> {
-    let paths = AppPaths::discover(cli.data_dir)?;
-    if let CliCommand::Serve { offline } = cli.command {
-        return daemon::run(paths, offline).await;
-    }
-    let request = into_request(cli.command)?;
+    let Cli {
+        data_dir,
+        json,
+        command,
+    } = cli;
+    let paths = AppPaths::discover(data_dir)?;
+    let command = match command {
+        CliCommand::Serve { offline } => return daemon::run(paths, offline).await,
+        CliCommand::Inbox {
+            command:
+                Some(InboxCommand::Watch {
+                    authors,
+                    topics,
+                    threads,
+                    poll_ms,
+                }),
+            cursor,
+            limit,
+        } => {
+            return watch::run(
+                &paths,
+                WatchOptions {
+                    cursor,
+                    limit,
+                    poll_ms,
+                    authors: authors.into_iter().collect::<BTreeSet<_>>(),
+                    topics: topics.into_iter().collect::<BTreeSet<_>>(),
+                    threads: threads.into_iter().collect::<BTreeSet<_>>(),
+                },
+                json,
+            )
+            .await;
+        }
+        command => command,
+    };
+    let request = into_request(command)?;
     let response = match ipc::call(&paths, request).await {
         Ok(response) => response,
         Err(error) => RpcResponse::failure(error),
     };
-    print_response(&response, cli.json)?;
-    if response.ok {
-        Ok(())
-    } else {
-        Err(MmError::new(
-            response
-                .error
-                .as_ref()
-                .map_or(crate::error::ErrorCode::Internal, |error| error.code),
-            response.error.as_ref().map_or_else(
-                || "unknown command failure".to_string(),
-                |error| error.message.clone(),
-            ),
-        ))
-    }
+    let outcome = response.clone().into_result().map(|_| ());
+    print_response(&response, json)?;
+    outcome
 }
 
 fn into_request(command: CliCommand) -> Result<CommandRequest> {
@@ -305,7 +342,14 @@ fn into_request(command: CliCommand) -> Result<CommandRequest> {
                 value: topic,
             },
         },
-        CliCommand::Inbox { cursor, limit } => CommandRequest::Inbox { cursor, limit },
+        CliCommand::Inbox {
+            command: None,
+            cursor,
+            limit,
+        } => CommandRequest::Inbox { cursor, limit },
+        CliCommand::Inbox {
+            command: Some(_), ..
+        } => return Err(MmError::internal("inbox watch was not handled locally")),
         CliCommand::Block { command } => match command {
             BlockCommand::Author(args) => CommandRequest::Block {
                 kind: BlockKind::Author,
@@ -389,5 +433,27 @@ mod tests {
             "ed25519:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ]);
         assert!(cli.is_ok());
+    }
+
+    #[test]
+    fn parses_filtered_jsonl_inbox_watch_shape() {
+        let id = "a".repeat(64);
+        let cli = Cli::try_parse_from([
+            "mm",
+            "--json",
+            "inbox",
+            "watch",
+            "--cursor",
+            "7",
+            "--limit",
+            "100",
+            "--author",
+            &format!("ed25519:{id}"),
+            "--thread",
+            &id,
+            "--poll-ms",
+            "250",
+        ]);
+        assert!(cli.is_ok(), "{cli:?}");
     }
 }

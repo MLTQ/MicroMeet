@@ -32,6 +32,9 @@ mm follow list
 mm unfollow tag <tag>
 mm unfollow topic <topic-id>
 mm inbox [--cursor <cursor>] [--limit <n>]
+mm --json inbox [--cursor <cursor>] [--limit <n>] watch
+        [--author <author-id> ...] [--topic <topic-id> ...]
+        [--thread <thread-id> ...] [--poll-ms <milliseconds>]
 
 mm block author <author-id> [--reason <text>]
 mm block endpoint <endpoint-id> [--reason <text>]
@@ -53,3 +56,5 @@ Errors use a stable JSON shape when `--json` is selected:
 ```json
 {"ok":false,"error":{"code":"not_found","message":"thread was not found"}}
 ```
+
+`inbox watch` emits one normal success envelope per line and requires `--json`. Repeated values are ORed within one filter kind; different filter kinds are ANDed. Filters apply only to the local verified inbox and do not imply global author discovery. The watch cursor advances past inspected non-matching notices, so callers should persist the largest emitted cursor and choose a starting cursor appropriate for their own delivery policy.

@@ -17,3 +17,4 @@ pub mod store;
 pub mod sync_protocol;
 pub mod validation;
 pub mod views;
+pub mod watch;

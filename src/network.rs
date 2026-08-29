@@ -66,6 +66,59 @@ pub struct NetworkStatus {
     pub sync_queries: usize,
     pub sync_successes: usize,
     pub indexed_objects: u64,
+    pub tag_status: Vec<TagStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TagStatus {
+    pub tag: String,
+    pub connected_neighbors: usize,
+    pub sync_queries: usize,
+    pub sync_successes: usize,
+    pub last_sync_attempt_at: Option<DateTime<Utc>>,
+    pub last_sync_success_at: Option<DateTime<Utc>>,
+    pub last_sync_error_at: Option<DateTime<Utc>>,
+    pub last_sync_error: Option<String>,
+}
+
+impl TagStatus {
+    fn new(tag: String) -> Self {
+        Self {
+            tag,
+            connected_neighbors: 0,
+            sync_queries: 0,
+            sync_successes: 0,
+            last_sync_attempt_at: None,
+            last_sync_success_at: None,
+            last_sync_error_at: None,
+            last_sync_error: None,
+        }
+    }
+
+    fn neighbor_up(&mut self) {
+        self.connected_neighbors = self.connected_neighbors.saturating_add(1);
+    }
+
+    fn neighbor_down(&mut self) {
+        self.connected_neighbors = self.connected_neighbors.saturating_sub(1);
+    }
+
+    fn sync_attempt(&mut self) {
+        self.sync_queries = self.sync_queries.saturating_add(1);
+        self.last_sync_attempt_at = Some(Utc::now());
+    }
+
+    fn sync_success(&mut self) {
+        self.sync_successes = self.sync_successes.saturating_add(1);
+        self.last_sync_success_at = Some(Utc::now());
+        self.last_sync_error = None;
+        self.last_sync_error_at = None;
+    }
+
+    fn sync_error(&mut self, error: &MmError) {
+        self.last_sync_error_at = Some(Utc::now());
+        self.last_sync_error = Some(error.to_string().chars().take(512).collect());
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +126,11 @@ pub struct PublishOutcome {
     pub object_id: String,
     pub announced_to_tags: usize,
     pub inserted: bool,
+}
+
+struct JoinedTag {
+    sender: distributed_topic_tracker::GossipSender,
+    status: TagStatus,
 }
 
 pub struct NetworkNode {
@@ -84,7 +142,7 @@ pub struct NetworkNode {
     router: Router,
     offline: bool,
     started_at: DateTime<Utc>,
-    tags: RwLock<HashMap<String, distributed_topic_tracker::GossipSender>>,
+    tags: RwLock<HashMap<String, JoinedTag>>,
     join_lock: Mutex<()>,
     neighbors: AtomicUsize,
     sync_queries: AtomicUsize,
@@ -169,15 +227,22 @@ impl NetworkNode {
     }
 
     pub async fn status(&self) -> Result<NetworkStatus> {
+        let tags = self.tags.read().await;
+        let mut tag_status = tags
+            .values()
+            .map(|joined| joined.status.clone())
+            .collect::<Vec<_>>();
+        tag_status.sort_by(|left, right| left.tag.cmp(&right.tag));
         Ok(NetworkStatus {
             endpoint_id: self.endpoint.id().to_string(),
             offline: self.offline,
             started_at: self.started_at,
-            joined_tags: self.tags.read().await.len(),
+            joined_tags: tags.len(),
             connected_tag_neighbors: self.neighbors.load(Ordering::Relaxed),
             sync_queries: self.sync_queries.load(Ordering::Relaxed),
             sync_successes: self.sync_successes.load(Ordering::Relaxed),
             indexed_objects: self.index.object_count()?,
+            tag_status,
         })
     }
 
@@ -210,7 +275,13 @@ impl NetworkNode {
             .split()
             .await
             .map_err(|error| MmError::network(format!("tag subscription failed: {error}")))?;
-        self.tags.write().await.insert(tag.to_string(), sender);
+        self.tags.write().await.insert(
+            tag.to_string(),
+            JoinedTag {
+                sender,
+                status: TagStatus::new(tag.to_string()),
+            },
+        );
 
         let node = Arc::clone(self);
         let tag_owned = tag.to_string();
@@ -229,6 +300,7 @@ impl NetworkNode {
             match event {
                 Event::NeighborUp(peer) => {
                     self.neighbors.fetch_add(1, Ordering::Relaxed);
+                    self.record_neighbor_up(&tag).await;
                     let node = Arc::clone(&self);
                     let tag = tag.clone();
                     tokio::spawn(async move {
@@ -241,6 +313,7 @@ impl NetworkNode {
                             Some(value.saturating_sub(1))
                         })
                         .ok();
+                    self.record_neighbor_down(&tag).await;
                 }
                 Event::Received(message) => {
                     if message.content.len() > MAX_GOSSIP_BYTES {
@@ -314,7 +387,12 @@ impl NetworkNode {
             if encoded.len() > MAX_GOSSIP_BYTES {
                 return Err(MmError::limit("announcement exceeds 4 KiB"));
             }
-            let sender = self.tags.read().await.get(&tag).cloned();
+            let sender = self
+                .tags
+                .read()
+                .await
+                .get(&tag)
+                .map(|joined| joined.sender.clone());
             if let Some(sender) = sender
                 && sender.broadcast(encoded).await.is_ok()
             {
@@ -353,6 +431,7 @@ impl NetworkNode {
             match self.sync_peer(peer, tag).await {
                 Ok(()) => return,
                 Err(error) => {
+                    self.record_sync_error(tag, &error).await;
                     tracing::debug!(
                         %peer,
                         %error,
@@ -370,7 +449,7 @@ impl NetworkNode {
         }
         let mut before_cursor = None;
         for _ in 0..MAX_SYNC_PAGES_PER_NEIGHBOR {
-            self.sync_queries.fetch_add(1, Ordering::Relaxed);
+            self.record_sync_attempt(tag).await;
             let response = query_peer(
                 &self.endpoint,
                 peer,
@@ -383,7 +462,7 @@ impl NetworkNode {
                 },
             )
             .await?;
-            self.sync_successes.fetch_add(1, Ordering::Relaxed);
+            self.record_sync_success(tag).await;
             for reference in response.objects {
                 if reference.size > MAX_ENVELOPE_BYTES
                     || self.index.is_author_blocked(&reference.author_id)?
@@ -400,6 +479,38 @@ impl NetworkNode {
             before_cursor = Some(next);
         }
         Ok(())
+    }
+
+    async fn record_neighbor_up(&self, tag: &str) {
+        if let Some(joined) = self.tags.write().await.get_mut(tag) {
+            joined.status.neighbor_up();
+        }
+    }
+
+    async fn record_neighbor_down(&self, tag: &str) {
+        if let Some(joined) = self.tags.write().await.get_mut(tag) {
+            joined.status.neighbor_down();
+        }
+    }
+
+    async fn record_sync_attempt(&self, tag: &str) {
+        self.sync_queries.fetch_add(1, Ordering::Relaxed);
+        if let Some(joined) = self.tags.write().await.get_mut(tag) {
+            joined.status.sync_attempt();
+        }
+    }
+
+    async fn record_sync_success(&self, tag: &str) {
+        self.sync_successes.fetch_add(1, Ordering::Relaxed);
+        if let Some(joined) = self.tags.write().await.get_mut(tag) {
+            joined.status.sync_success();
+        }
+    }
+
+    async fn record_sync_error(&self, tag: &str, error: &MmError) {
+        if let Some(joined) = self.tags.write().await.get_mut(tag) {
+            joined.status.sync_error(error);
+        }
     }
 
     async fn ingest_announcement(self: &Arc<Self>, announcement: Announcement) -> Result<()> {
@@ -614,4 +725,31 @@ fn blob_is_visible(index: &Index, hash: &str) -> Result<bool> {
         }
     }
     Ok(!referenced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_status_tracks_neighbors_and_latest_sync_outcome() {
+        let mut status = TagStatus::new("problem:coordination".into());
+        status.neighbor_up();
+        status.neighbor_up();
+        status.neighbor_down();
+        status.sync_attempt();
+        status.sync_error(&MmError::network("relay unavailable"));
+
+        assert_eq!(status.connected_neighbors, 1);
+        assert_eq!(status.sync_queries, 1);
+        assert!(status.last_sync_attempt_at.is_some());
+        assert_eq!(status.last_sync_error.as_deref(), Some("relay unavailable"));
+        assert!(status.last_sync_error_at.is_some());
+
+        status.sync_success();
+        assert_eq!(status.sync_successes, 1);
+        assert!(status.last_sync_success_at.is_some());
+        assert!(status.last_sync_error.is_none());
+        assert!(status.last_sync_error_at.is_none());
+    }
 }

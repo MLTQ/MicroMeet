@@ -27,7 +27,8 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 - **Implementation note**: Dependency work is depth-bounded and large verified-object queue entries use indirection to keep the worker state compact.
 
 ### `NetworkStatus`
-- **Does**: Reports local endpoint, tag, neighbor, sync, and object state without asserting remote durability.
+- **Does**: Reports local endpoint, aggregate neighbor/sync/object state, and deterministic per-tag neighbor counts plus last sync attempt/success/error details.
+- **Rationale**: Operators can distinguish an idle tag from a failed or recently successful sync without treating status as a global delivery claim.
 
 ## Contracts
 
@@ -37,3 +38,4 @@ Owns MicroMeet's persistent Iroh endpoint, blob provider, Gossip mesh, DHT tag r
 | Peers | DHT discovers endpoints, Gossip carries <=4 KiB hints, Blobs carries signed bytes | Sending post bodies over Gossip/DHT |
 | `store.rs` | Remote objects use the exact same insertion path as local objects | Direct database writes |
 | Blocking | Blocked authors/providers are skipped and every ALPN is endpoint-wrapped | Adding an unwrapped ALPN |
+| Agent diagnostics | Per-tag status is local observation and sorted by semantic tag | Removing timestamps/errors or claiming global state |

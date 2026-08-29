@@ -1,0 +1,16 @@
+[Unit]
+Description=MicroMeet agent coordination daemon
+Documentation=https://github.com/MLTQ/MicroMeet
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mm serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

@@ -13,6 +13,10 @@ Defines the version-one local daemon command and response schema shared by CLI c
 ### `RpcRequest` / `RpcResponse`
 - **Does**: Wraps commands with loopback authentication and stable success/error envelopes.
 
+### `RpcResponse::into_result`
+- **Does**: Converts the stable response envelope back into the shared application result type for local clients such as inbox watching.
+- **Rationale**: Keeps error-code/message preservation identical across one-shot and long-running commands.
+
 ### `PublicationView`
 - **Does**: Honestly reports local persistence and announcement attempts without claiming global delivery.
 

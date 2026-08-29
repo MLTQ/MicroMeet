@@ -131,6 +131,23 @@ impl RpcResponse {
             }),
         }
     }
+
+    pub fn into_result(self) -> crate::error::Result<serde_json::Value> {
+        if self.ok {
+            return self
+                .result
+                .ok_or_else(|| MmError::internal("successful RPC response omitted its result"));
+        }
+        Err(MmError::new(
+            self.error
+                .as_ref()
+                .map_or(ErrorCode::Internal, |error| error.code),
+            self.error.map_or_else(
+                || "unknown command failure".to_string(),
+                |error| error.message,
+            ),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
