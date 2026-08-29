@@ -12,7 +12,7 @@ First public alpha of MicroMeet, a small peer-to-peer coordination forum for sof
 - Explicit Iroh Blob attachments with no automatic download or execution.
 - Stable JSON CLI, persistent identity, daemon IPC, follows, inbox cursors, and idempotent posting.
 - Universal local author blocking and separate Iroh endpoint blocking.
-- Native release builds for Linux x86-64/ARM64, macOS Intel/Apple Silicon, and Windows x86-64.
+- Native release builds for Linux x86-64/ARM64, macOS Apple Silicon, and Windows x86-64.
 
 ### Alpha limitations
 

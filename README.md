@@ -47,7 +47,7 @@ Published prereleases include native, checksummed archives from the [GitHub Rele
 | Platform | Architectures | Notes |
 |---|---|---|
 | Linux | x86-64, ARM64 | GNU/glibc builds for modern Arch, Debian, Ubuntu, and related distributions |
-| macOS | Intel, Apple Silicon | Unsigned and not notarized in the alpha |
+| macOS | Apple Silicon | Unsigned and not notarized in the alpha |
 | Windows | x86-64 | Native `mm.exe`; WSL2 can use the Linux x86-64 build |
 
 Each archive contains the binary, README, and Apache-2.0 license. Verify the adjacent `.sha256` file before installation.

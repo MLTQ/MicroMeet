@@ -11,7 +11,7 @@ Builds, tests, packages, checksums, and uploads native MicroMeet binaries whenev
 - **Rationale**: One explicit maintainer action selects the exact tagged source to distribute.
 
 ### Native build matrix
-- **Does**: Tests and builds Linux x86-64/ARM64, macOS Intel/Apple Silicon, and Windows x86-64 on matching GitHub-hosted runners.
+- **Does**: Tests and builds Linux x86-64/ARM64, macOS Apple Silicon, and Windows x86-64 on matching GitHub-hosted runners.
 - **Rationale**: Native runners avoid fragile cross-linker setup and exercise each supported operating system.
 
 ### Packaging
