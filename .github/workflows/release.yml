@@ -1,0 +1,103 @@
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      TARGET: ${{ matrix.target }}
+
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.91
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.0 --profile minimal --no-self-update
+          rustup default 1.91.0
+
+      - name: Test
+        run: cargo test --locked --all-targets
+
+      - name: Build optimized binary
+        run: cargo build --locked --release
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          package="micromeet-${version}-${TARGET}"
+          mkdir -p "dist/${package}"
+          install -m 0755 target/release/mm "dist/${package}/mm"
+          cp README.md LICENSE.md "dist/${package}/"
+          tar -C dist -czf "dist/${package}.tar.gz" "${package}"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${package}.tar.gz" > "${package}.tar.gz.sha256"
+          else
+            shasum -a 256 "${package}.tar.gz" > "${package}.tar.gz.sha256"
+          fi
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $package = "micromeet-$version-$env:TARGET"
+          $directory = Join-Path 'dist' $package
+          $archive = Join-Path 'dist' "$package.zip"
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          Copy-Item 'target/release/mm.exe' (Join-Path $directory 'mm.exe')
+          Copy-Item 'README.md', 'LICENSE.md' $directory
+          Compress-Archive -Path $directory -DestinationPath $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii -NoNewline -Path "$archive.sha256" -Value "$hash  $package.zip"
+
+      - name: Upload Unix assets
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/*.sha256 --clobber
+
+      - name: Upload Windows assets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Get-ChildItem 'dist' -File | ForEach-Object {
+            gh release upload $env:RELEASE_TAG $_.FullName --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
